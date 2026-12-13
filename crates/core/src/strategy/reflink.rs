@@ -109,17 +109,17 @@ fn import_directory_linux_with_filter(
             directories.push((source.to_path_buf(), destination));
         } else if file_type.is_file() {
             let key = (metadata.dev(), metadata.ino());
-            if metadata.nlink() > 1 {
-                if let Some(existing) = hard_links.get(&key) {
-                    fs::hard_link(existing, &destination)?;
-                } else {
-                    reflink_file_linux(source, &destination)?;
-                    hard_links.insert(key, destination.clone());
-                }
+            if metadata.nlink() > 1
+                && let Some(existing) = hard_links.get(&key)
+            {
+                fs::hard_link(existing, &destination)?;
             } else {
                 reflink_file_linux(source, &destination)?;
+                copy_metadata_linux(source, &destination, MetadataTarget::FileOrDirectory)?;
+                if metadata.nlink() > 1 {
+                    hard_links.insert(key, destination);
+                }
             }
-            copy_metadata_linux(source, &destination, MetadataTarget::FileOrDirectory)?;
         } else if file_type.is_symlink() {
             std::os::unix::fs::symlink(fs::read_link(source)?, &destination)?;
             copy_metadata_linux(source, &destination, MetadataTarget::Symlink)?;
@@ -447,6 +447,7 @@ mod tests {
         fs::create_dir_all(&locked).unwrap();
         let object = locked.join("8a474f");
         fs::write(&object, "object").unwrap();
+        fs::hard_link(&object, source.join("alias")).unwrap();
         set_xattr(&object, "user.rift_test", b"file");
         fs::set_permissions(&object, fs::Permissions::from_mode(0o444)).unwrap();
         set_xattr(&locked, "user.rift_test", b"dir");
@@ -469,6 +470,10 @@ mod tests {
             0o444
         );
         assert_eq!(get_xattr(&copied.join("8a474f"), "user.rift_test"), b"file");
+        assert_eq!(
+            fs::metadata(copied.join("8a474f")).unwrap().ino(),
+            fs::metadata(destination.join("alias")).unwrap().ino()
+        );
         assert_eq!(
             fs::metadata(&copied).unwrap().permissions().mode() & 0o777,
             0o555
