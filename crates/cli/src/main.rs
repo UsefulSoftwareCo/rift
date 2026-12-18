@@ -32,6 +32,7 @@ struct Cli {
 enum Shell {
     Bash,
     Zsh,
+    Fish,
     Nushell,
 }
 
@@ -43,7 +44,7 @@ impl Shell {
                 format!(
                     r#"rift() {{
   case "${{1-}}" in
-    init|create|remove)
+    init|create|land|remove)
       local __rift_cwd
       __rift_cwd="$({executable} --shell-cwd "$@")" || return $?
       if [ -n "$__rift_cwd" ]; then
@@ -57,12 +58,30 @@ impl Shell {
 }}"#,
                 )
             }
+            Shell::Fish => {
+                let path = executable.replace('\\', "\\\\").replace('\'', "\\'");
+                format!(
+                    r#"function rift
+    switch "$argv[1]"
+        case init create land remove
+            set -l destination ('{path}' --shell-cwd $argv)
+            set -l result $status
+            if test -n "$destination"
+                builtin cd -- "$destination"; or return $status
+            end
+            return $result
+        case '*'
+            '{path}' $argv
+    end
+end"#
+                )
+            }
             Shell::Nushell => {
                 let executable = nushell_shell_quote(executable);
                 format!(
                     r#"def --env --wrapped rift [...rest] {{
   match ($rest | get 0? | default "" | into string) {{
-    "init" | "create" | "remove" => {{
+    "init" | "create" | "land" | "remove" => {{
       let cwd = (^{executable} --shell-cwd ...$rest | str trim)
       if ($cwd | is-not-empty) {{
         cd $cwd
@@ -90,8 +109,11 @@ enum Command {
         #[arg(long)]
         here: bool,
     },
+    /// Start a Git task with a new name, or snapshot an existing source path
     Create {
+        #[arg(value_name = "TASK_OR_FROM")]
         from: Option<PathBuf>,
+        /// Name a detached snapshot instead of starting a task
         #[arg(long)]
         name: Option<String>,
         #[arg(long)]
@@ -100,6 +122,12 @@ enum Command {
         copy_all: bool,
         #[arg(long)]
         no_hooks: bool,
+    },
+    /// Integrate and publish the current task, then return to the root workspace
+    Land {
+        /// Shell command to run on the integrated tree before publishing
+        #[arg(long)]
+        check: Option<String>,
     },
     Remove {
         at: Option<PathBuf>,
@@ -213,26 +241,47 @@ fn run() -> Result<()> {
             copy_all,
             no_hooks,
         } => {
-            let destination = manager.create_with_options(
-                Create::new(from.unwrap_or(std::env::current_dir()?))
-                    .with_name(name)
-                    .with_storage(into),
-                CreateOptions::default()
-                    .copy_mode(if copy_all {
-                        CopyMode::All
-                    } else {
-                        CopyMode::Filtered
-                    })
-                    .hook_mode(if no_hooks {
-                        HookMode::Skip
-                    } else {
-                        HookMode::Run
-                    }),
-            )?;
+            let options = CreateOptions::default()
+                .copy_mode(if copy_all {
+                    CopyMode::All
+                } else {
+                    CopyMode::Filtered
+                })
+                .hook_mode(if no_hooks {
+                    HookMode::Skip
+                } else {
+                    HookMode::Run
+                });
+            let cwd = std::env::current_dir()?;
+            let destination = match from {
+                Some(arg)
+                    if name.is_none()
+                        && arg.file_name() == Some(arg.as_os_str())
+                        && !arg.try_exists()? =>
+                {
+                    let task = arg
+                        .into_os_string()
+                        .into_string()
+                        .map_err(|_| rift::Error::Path("task names must be UTF-8".into()))?;
+                    manager.create_task(Create::new(cwd).named(task).with_storage(into), options)?
+                }
+                from => manager.create_with_options(
+                    Create::new(from.unwrap_or(cwd))
+                        .with_name(name)
+                        .with_storage(into),
+                    options,
+                )?,
+            };
             if cli.shell_cwd {
                 eprintln!("created {}", destination.display());
             }
             println!("{}", destination.display());
+            Ok(())
+        }
+        Command::Land { check } => {
+            let task = manager.workspace(std::env::current_dir()?)?;
+            let root = manager.land(&task, check.as_deref())?;
+            println!("{}", root.display());
             Ok(())
         }
         Command::Remove {
@@ -423,7 +472,7 @@ mod tests {
     fn shell_init_renders_posix_wrapper_for_bash_and_zsh() {
         let wrapper = r#"rift() {
   case "${1-}" in
-    init|create|remove)
+    init|create|land|remove)
       local __rift_cwd
       __rift_cwd="$('/tmp/rift' --shell-cwd "$@")" || return $?
       if [ -n "$__rift_cwd" ]; then
@@ -444,7 +493,7 @@ mod tests {
     fn shell_init_renders_nushell_wrapper() {
         let wrapper = r#"def --env --wrapped rift [...rest] {
   match ($rest | get 0? | default "" | into string) {
-    "init" | "create" | "remove" => {
+    "init" | "create" | "land" | "remove" => {
       let cwd = (^r#'/tmp/rift'# --shell-cwd ...$rest | str trim)
       if ($cwd | is-not-empty) {
         cd $cwd

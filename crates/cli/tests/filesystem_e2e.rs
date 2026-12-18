@@ -1,4 +1,7 @@
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
+#[path = "support/land.rs"]
+mod land;
+#[cfg(unix)]
 mod support;
 
 #[cfg(target_os = "linux")]
@@ -19,6 +22,7 @@ fn supported_filesystem_cli_round_trip() {
     if !supported_linux_filesystem_tests_required() {
         return;
     }
+    land::workflows();
     let fixture = CliFixture::current_filesystem(".rift-cli-supported-");
     let source = fixture.root().join("source");
     create_workspace(&source);

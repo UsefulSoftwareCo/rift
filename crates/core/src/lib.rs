@@ -7,6 +7,7 @@ mod marker;
 mod name;
 mod registry;
 mod strategy;
+mod task;
 
 #[cfg(all(test, target_os = "linux"))]
 mod linux_filesystem_tests;
@@ -196,10 +197,29 @@ impl Manager {
         input: Create,
         options: CreateOptions,
     ) -> Result<PathBuf> {
+        self.create_inner(input, options, false)
+    }
+
+    /// Create a direct child on a same-named Git branch before postcreate runs.
+    pub fn create_task(&mut self, input: Create, options: CreateOptions) -> Result<PathBuf> {
+        self.create_inner(input, options, true)
+    }
+
+    fn create_inner(
+        &mut self,
+        input: Create,
+        options: CreateOptions,
+        task: bool,
+    ) -> Result<PathBuf> {
         let requested = existing_directory(&input.from)?;
         let source = self.workspace_from(&requested)?;
         let from = source.path.clone();
         let git = git::check_source(&from)?;
+        if task && (source.parent_id.is_some() || !git.is_repository()) {
+            return Err(Error::UnsafeGit(
+                "start tasks from a registered Git root".into(),
+            ));
+        }
         let root = self.root(&source)?;
         let id = RiftId::new();
         let destination_parent = match input.into {
@@ -238,7 +258,11 @@ impl Manager {
             marker::write(&destination, &id)?;
             if git.is_repository() {
                 git::hide_marker(&destination)?;
-                git::detach_destination(&destination)?;
+                if task {
+                    task::start(&destination, name.as_str())?;
+                } else {
+                    git::detach_destination(&destination)?;
+                }
             }
             if git.is_repository() {
                 git::hide_marker(&from)?;

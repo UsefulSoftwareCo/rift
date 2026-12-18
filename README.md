@@ -44,7 +44,23 @@ rift init
 
 On Linux, first initialization of an ordinary btrfs directory performs a reflink import into a new btrfs subvolume and swaps it into the same path. On other Linux filesystems, initialization verifies native reflink support and registers the directory in place. This includes XFS and other filesystems when their `FICLONE` support succeeds. If the selected root is registered already, no conversion occurs. If its `.rift` marker is missing, `rift init` restores it and completes any required setup.
 
-### Create
+### Start and land a Git task
+
+With [shell integration](#shell-integration) enabled, start in the clean, initialized checkout on its default branch.
+
+```bash
+rift create parser-fix
+# Edit, test, and commit on the new parser-fix branch.
+rift land
+```
+
+A new single-component name starts a task. An existing path selects a source workspace as before. If a directory already has the name you want, choose a different task name. Without shell integration, use `cd "$(rift create parser-fix)"` and `cd "$(rift land)"`.
+
+`land` checks the root branch against the default advertised by `origin`, fetches that branch and merges its latest commits into the task. To check the integrated tree before pushing, use `rift land --check 'cargo test'`. A normal push publishes only the default branch. The root checkout then fast-forwards and Rift moves the task into its trash. In a repository with no remotes, the original root branch is the target and everything stays local.
+
+Commit your work first. Dirty checkouts, child rifts, a changed branch or unpushed root commits block landing. Resolve and commit merge conflicts in the task, then run `rift land` again. If checks or a push fail, the task remains available. If the push succeeded but local cleanup failed, the commit is already published. Fix the reported issue and retry. Use your usual PR workflow wherever review is required.
+
+### Create a snapshot
 
 ```bash
 rift create
@@ -60,7 +76,7 @@ By default, creation omits heavyweight regenerable dependency and build artifact
 
 On btrfs, exact copies use writable subvolume snapshots and filtered copies use a reflink import into a new subvolume. On other reflink-capable Linux filesystems, Rift reflink-clones the selected directory tree. On macOS, exact copies use APFS `clonefile`, and filtered copies clone included entries.
 
-When the workspace is a Git repository, the new workspace has detached `HEAD` and retains index and working-tree state.
+Git snapshots created with `--name`, a source path or no arguments retain detached `HEAD`, index and working-tree state. Only tasks started with a new positional name support `land`.
 
 If the source contains `.rift.toml`, `rift create` runs configured postcreate hooks after the workspace is created, registered, and prepared. Use `--no-hooks` to skip them.
 
@@ -104,11 +120,15 @@ Removing a source root requires `-f` in the CLI. The source directory remains on
 eval "$(rift shell-init zsh)" # or bash
 ```
 
+```fish
+rift shell-init fish | source
+```
+
 ```nushell
 rift shell-init nushell | save -f (($nu.user-autoload-dirs | first) | path join "rift.nu")
 ```
 
-The shell wrapper changes directory after `init` conversion, `create`, or removal of the current created rift.
+The shell wrapper changes directory after `init` conversion, `create`, `land`, or removal of the current created rift.
 
 ## Storage
 
