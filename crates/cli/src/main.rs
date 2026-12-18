@@ -172,7 +172,18 @@ fn error_message(error: &rift::Error) -> String {
 }
 
 fn run() -> Result<()> {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error)
+            if error.kind() == clap::error::ErrorKind::DisplayHelp
+                && std::env::args_os().nth(1).as_deref()
+                    == Some(std::ffi::OsStr::new("--shell-cwd")) =>
+        {
+            eprint!("{error}");
+            return Ok(());
+        }
+        Err(error) => error.exit(),
+    };
     let command = match cli.command {
         Command::ShellInit { shell } => {
             print_shell_init(shell);
