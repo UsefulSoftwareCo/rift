@@ -1,6 +1,6 @@
 use crate::{Error, Result};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -41,6 +41,50 @@ pub(crate) fn check_source(path: &Path) -> Result<Source> {
         }
     }
     Ok(Source::Repository)
+}
+
+/// Paths in the index of the repository rooted at `path`, relative to it.
+pub(crate) fn tracked_files(path: &Path) -> Result<Vec<PathBuf>> {
+    let git = path.join(".git");
+    // Without an index nothing is tracked, even if `.git` is not a repository.
+    if !git.join("index").try_exists()? {
+        return Ok(Vec::new());
+    }
+    let output = Command::new("git")
+        .current_dir(path)
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .arg("--git-dir")
+        .arg(&git)
+        .args(["ls-files", "-z"])
+        .output()?;
+    if !output.status.success() {
+        return Err(Error::UnsafeGit(format!(
+            "cannot list tracked files in {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim_end()
+        )));
+    }
+    output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .map(path_from_git)
+        .collect()
+}
+
+#[cfg(unix)]
+fn path_from_git(name: &[u8]) -> Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(std::ffi::OsStr::from_bytes(name).into())
+}
+
+#[cfg(not(unix))]
+fn path_from_git(name: &[u8]) -> Result<PathBuf> {
+    std::str::from_utf8(name)
+        .map(PathBuf::from)
+        .map_err(|error| Error::Path(error.to_string()))
 }
 
 pub(crate) fn hide_marker(path: &Path) -> Result<()> {

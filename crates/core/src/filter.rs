@@ -1,24 +1,48 @@
+use crate::{Result, git};
+use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct CopyFilter;
+/// Skips regenerable artifacts by name, except files Git tracks: those are
+/// source whatever their directory is called, and dropping them leaves the
+/// copy with uncommitted deletions.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CopyFilter {
+    /// Tracked paths that look like artifacts, with their artifact ancestors.
+    tracked: HashSet<PathBuf>,
+}
 
 impl CopyFilter {
-    pub(crate) fn excludes(self, path: &Path) -> bool {
-        let parts = path
-            .components()
-            .filter_map(|component| match component {
-                Component::Normal(part) => Some(part),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-
-        parts.iter().any(|part| excludes_component(part))
-            || parts
-                .windows(2)
-                .any(|parts| matches_yarn_artifact(parts[0], parts[1]))
+    pub(crate) fn for_source(source: &Path) -> Result<Self> {
+        let mut tracked = HashSet::new();
+        for path in git::tracked_files(source)? {
+            tracked.extend(
+                path.ancestors()
+                    .take_while(|path| is_artifact(path))
+                    .map(Path::to_path_buf),
+            );
+        }
+        Ok(Self { tracked })
     }
+
+    pub(crate) fn excludes(&self, path: &Path) -> bool {
+        is_artifact(path) && !self.tracked.contains(path)
+    }
+}
+
+fn is_artifact(path: &Path) -> bool {
+    let parts = path
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    parts.iter().any(|part| excludes_component(part))
+        || parts
+            .windows(2)
+            .any(|parts| matches_yarn_artifact(parts[0], parts[1]))
 }
 
 fn excludes_component(part: &OsStr) -> bool {
@@ -62,7 +86,7 @@ mod tests {
 
     #[test]
     fn excludes_artifacts_at_any_depth() {
-        let filter = CopyFilter;
+        let filter = CopyFilter::default();
 
         assert!(filter.excludes(Path::new("packages/app/node_modules/react/index.js")));
         assert!(filter.excludes(Path::new("packages/app/.yarn/cache/react.zip")));

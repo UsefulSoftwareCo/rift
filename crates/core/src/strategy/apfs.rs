@@ -19,7 +19,7 @@ fn clone_filtered_directory_apfs(from: &Path, to: &Path) -> Result<()> {
     use std::collections::HashMap;
     use std::os::unix::fs::MetadataExt;
 
-    let filter = CopyFilter;
+    let filter = CopyFilter::for_source(from)?;
     let mut hard_links = HashMap::new();
     let mut directories = Vec::new();
     fs::create_dir(to)?;

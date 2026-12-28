@@ -67,7 +67,8 @@ pub(super) fn import_directory_linux_filtered(
     to: &Path,
     progress: &mut dyn FnMut(InitProgress),
 ) -> Result<()> {
-    import_directory_linux_with_filter(from, to, progress, Some(CopyFilter))
+    let filter = CopyFilter::for_source(from)?;
+    import_directory_linux_with_filter(from, to, progress, Some(filter))
 }
 
 fn import_directory_linux_with_filter(
@@ -86,7 +87,7 @@ fn import_directory_linux_with_filter(
         .follow_links(false)
         .into_iter()
         .filter_entry(|entry| {
-            filter.map_or(true, |filter| {
+            filter.as_ref().map_or(true, |filter| {
                 entry
                     .path()
                     .strip_prefix(from)

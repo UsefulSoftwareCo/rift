@@ -145,6 +145,15 @@ enum Command {
     Gc,
 }
 
+/// `cd ""` succeeds without moving, so after a failed create with empty output
+/// `cd "$(rift create x)" && git reset --hard` would run in the caller's
+/// checkout. Print a path that can never exist, so that `cd` fails instead.
+fn print_failed_create_path() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("create")) {
+        println!("/dev/null/rift-create-failed");
+    }
+}
+
 fn main() {
     if let Err(error) = run() {
         let message = match &error {
@@ -152,6 +161,7 @@ fn main() {
             _ => error.to_string(),
         };
         eprintln!("{message}");
+        print_failed_create_path();
         std::process::exit(1);
     }
 }
@@ -182,7 +192,12 @@ fn run() -> Result<()> {
             eprint!("{error}");
             return Ok(());
         }
-        Err(error) => error.exit(),
+        Err(error) => {
+            if error.use_stderr() {
+                print_failed_create_path();
+            }
+            error.exit()
+        }
     };
     let command = match cli.command {
         Command::ShellInit { shell } => {

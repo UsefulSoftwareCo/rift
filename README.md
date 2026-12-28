@@ -70,7 +70,7 @@ rift create --copy-all
 rift create --no-hooks
 ```
 
-`rift create` searches upward for `.rift`, copies that managed workspace, records the immediate parent, and prints the new workspace path to stdout.
+`rift create` searches upward for `.rift`, copies that managed workspace, records the immediate parent, and prints the new workspace path to stdout. On failure it prints a path that cannot exist, so `cd "$(rift create name)" && ...` stops instead of continuing in the current directory.
 
 By default, creation omits heavyweight regenerable dependency and build artifacts such as `node_modules`, `target`, virtualenvs, framework caches, `dist`, `build`, and `coverage`. Manifests and lockfiles are preserved. Use `--copy-all` to keep the previous exact-copy behavior.
 

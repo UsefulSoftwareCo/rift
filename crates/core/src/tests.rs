@@ -164,6 +164,67 @@ fn create_filters_regenerable_artifacts_by_default() {
 }
 
 #[test]
+fn create_task_keeps_tracked_files_in_artifact_directories() {
+    let temp = TempDir::new().unwrap();
+    let source = source(&temp);
+    let fixture = "fixtures/node_modules/pkg/index.js";
+    fs::create_dir_all(source.join("fixtures/node_modules/pkg/dist")).unwrap();
+    fs::write(source.join(fixture), "tracked").unwrap();
+    fs::write(source.join(".gitignore"), "node_modules\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-f", "."],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    ] {
+        let status = Command::new("git").current_dir(&source).args(args).status();
+        assert!(status.unwrap().success());
+    }
+    // Untracked neighbours are still regenerable.
+    fs::write(source.join("fixtures/node_modules/pkg/dist/out.js"), "").unwrap();
+    fs::create_dir_all(source.join("fixtures/node_modules/other")).unwrap();
+    fs::create_dir_all(source.join("node_modules/pkg")).unwrap();
+    let mut manager = manager(&temp);
+    manager.init(&source).unwrap();
+
+    let child = manager
+        .create_task(
+            create_input(source.clone(), "feature"),
+            CreateOptions::default(),
+        )
+        .unwrap();
+
+    assert_eq!(fs::read_to_string(child.join(fixture)).unwrap(), "tracked");
+    assert!(!child.join("fixtures/node_modules/pkg/dist").exists());
+    assert!(!child.join("fixtures/node_modules/other").exists());
+    assert!(!child.join("node_modules").exists());
+}
+
+#[test]
+fn create_copies_a_git_directory_without_an_index() {
+    let temp = TempDir::new().unwrap();
+    let source = source(&temp);
+    fs::create_dir_all(source.join(".git/objects")).unwrap();
+    fs::create_dir(source.join("dist")).unwrap();
+    let mut manager = manager(&temp);
+    manager.init(&source).unwrap();
+
+    let child = manager
+        .create(create_input(source.clone(), "no-index"))
+        .unwrap();
+
+    assert!(child.join(".git/objects").exists());
+    assert!(!child.join("dist").exists());
+}
+
+#[test]
 fn create_copy_all_preserves_regenerable_artifacts() {
     let temp = TempDir::new().unwrap();
     let source = source(&temp);
