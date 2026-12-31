@@ -1,17 +1,18 @@
-use super::Strategy;
-use crate::{CopyMode, Error, Result, filter::CopyFilter};
+use super::{Contents, CopiedFiles, Strategy};
+use crate::{Error, Result, filter::CopyFilter};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 pub(super) struct ApfsStrategy;
 
 impl Strategy for ApfsStrategy {
-    fn copy_directory(&self, from: &Path, to: &Path, mode: CopyMode) -> Result<()> {
-        match mode {
-            CopyMode::All => clone_directory_apfs(from, to),
-            CopyMode::Filtered => clone_filtered_directory_apfs(from, to),
+    fn copy_directory(&self, from: &Path, to: &Path, what: Contents) -> Result<CopiedFiles> {
+        match what {
+            Contents::All => clone_directory_apfs(from, to)?,
+            Contents::Filtered { leave_out } => clone_filtered_directory_apfs(from, to, leave_out)?,
         }
+        Ok(CopiedFiles::new())
     }
 }
 
@@ -28,11 +29,11 @@ fn clone_directory_apfs(from: &Path, to: &Path) -> Result<()> {
     copy_metadata_apfs(from, to, MetadataTarget::FileOrDirectory)
 }
 
-fn clone_filtered_directory_apfs(from: &Path, to: &Path) -> Result<()> {
+fn clone_filtered_directory_apfs(from: &Path, to: &Path, leave_out: &[PathBuf]) -> Result<()> {
     use std::collections::HashMap;
     use std::os::unix::fs::MetadataExt;
 
-    let filter = CopyFilter::for_source(from)?;
+    let filter = CopyFilter::for_source(from, leave_out)?;
     let mut hard_links = HashMap::new();
     let mut directories = Vec::new();
     fs::create_dir(to)?;
@@ -270,7 +271,7 @@ mod tests {
         let strategy = ApfsStrategy;
 
         strategy
-            .copy_directory(&source, &destination, CopyMode::All)
+            .copy_directory(&source, &destination, Contents::All)
             .unwrap();
         assert_eq!(
             fs::read_to_string(destination.join("nested/file.txt")).unwrap(),
@@ -292,7 +293,7 @@ mod tests {
         fs::set_permissions(&source, fs::Permissions::from_mode(0o750)).unwrap();
         let destination = temp.path().join("destination");
         ApfsStrategy
-            .copy_directory(&source, &destination, CopyMode::All)
+            .copy_directory(&source, &destination, Contents::All)
             .unwrap();
 
         assert!(!destination.join(".git").exists());
@@ -317,7 +318,7 @@ mod tests {
             fs::create_dir(&source).unwrap();
             assert!(
                 ApfsStrategy
-                    .copy_directory(&source, &destination, CopyMode::All)
+                    .copy_directory(&source, &destination, Contents::All)
                     .is_ok()
             );
         }
@@ -342,7 +343,7 @@ mod tests {
         fs::write(source.join("node_modules/pkg/index.js"), "module").unwrap();
 
         ApfsStrategy
-            .copy_directory(&source, &destination, CopyMode::Filtered)
+            .copy_directory(&source, &destination, Contents::Filtered { leave_out: &[] })
             .unwrap();
 
         assert!(!destination.join("node_modules").exists());
@@ -401,7 +402,7 @@ mod tests {
         fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
 
         ApfsStrategy
-            .copy_directory(&source, &destination, CopyMode::Filtered)
+            .copy_directory(&source, &destination, Contents::Filtered { leave_out: &[] })
             .unwrap();
 
         let cloned = destination.join("object");

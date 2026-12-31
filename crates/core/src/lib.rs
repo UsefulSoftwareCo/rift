@@ -4,8 +4,11 @@ mod git;
 mod git_copy;
 mod hook;
 mod id;
+#[cfg(unix)]
+mod index;
 mod marker;
 mod name;
+mod parallel;
 mod registry;
 mod strategy;
 mod task;
@@ -20,7 +23,8 @@ use name::RiftName;
 use registry::{MovedRecord, PathRecord, Record, Registry, SubtreeScope};
 use std::fs;
 use std::path::{Path, PathBuf};
-use strategy::{Strategy, StrategyInit};
+use std::time::SystemTime;
+use strategy::{Contents, Strategy, StrategyInit};
 use thiserror::Error;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -245,22 +249,48 @@ impl Manager {
             HookMode::Skip => config::Config::default(),
         };
 
+        // New work starts from a commit. What the source looks like otherwise,
+        // it shows here, before anything is copied.
+        let work = task && options.copy_mode == CopyMode::Filtered;
+        if task {
+            task::check_root(&from, work)?;
+        }
+        let leave_out = match work && !task::is_sparse(&from)? {
+            true => config.leave_out(),
+            false => &[],
+        };
+
         // A copy that is killed halfway must not look like a workspace, so it
         // gets its name only when it is complete.
         let partial = destination_parent.join(format!(".rift-{id}.partial"));
         let result: Result<()> = (|| {
-            self.strategy
-                .copy_directory(&from, &partial, options.copy_mode)?;
+            #[cfg(unix)]
+            let started = SystemTime::now();
+            let contents = match options.copy_mode {
+                CopyMode::All => Contents::All,
+                CopyMode::Filtered => Contents::Filtered { leave_out },
+            };
+            #[cfg_attr(not(unix), allow(unused_variables))]
+            let copied = self.strategy.copy_directory(&from, &partial, contents)?;
             // A btrfs snapshot is of one moment, and has it already.
             let git_directory = partial.join(".git");
             if git_copy::applies_to(&from) && !git_directory.exists() {
-                git_copy::copy(&from.join(".git"), &git_directory)?;
+                let scope = match work {
+                    true => git_copy::Scope::Work,
+                    false => git_copy::Scope::Everything,
+                };
+                git_copy::copy(&from.join(".git"), &git_directory, scope)?;
             }
+            if task {
+                task::check_independent(&partial)?;
+            }
+            #[cfg(unix)]
+            index::refresh(&partial, &copied, started)?;
             marker::write(&partial, &id)?;
             if git.is_repository() {
                 git::hide_marker(&partial)?;
                 if task {
-                    task::start(&partial, name.as_str())?;
+                    task::start(&partial, name.as_str(), leave_out, work)?;
                 } else {
                     git::detach_destination(&partial)?;
                 }

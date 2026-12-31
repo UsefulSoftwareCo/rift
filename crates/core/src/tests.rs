@@ -1,5 +1,5 @@
 use super::*;
-use crate::strategy::{FailureStrategy, Strategy, TestStrategy};
+use crate::strategy::{CopiedFiles, FailureStrategy, Strategy, TestStrategy};
 use std::cell::Cell;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -478,7 +478,7 @@ struct InitializingStrategy {
 }
 
 impl Strategy for InitializingStrategy {
-    fn copy_directory(&self, _from: &Path, _to: &Path, _mode: CopyMode) -> Result<()> {
+    fn copy_directory(&self, _from: &Path, _to: &Path, _what: Contents) -> Result<CopiedFiles> {
         unreachable!()
     }
 
@@ -956,7 +956,7 @@ fn linked_git_worktree_source_is_rejected_after_initialization() {
 struct PartialFailureStrategy;
 
 impl Strategy for PartialFailureStrategy {
-    fn copy_directory(&self, _from: &Path, to: &Path, _mode: CopyMode) -> Result<()> {
+    fn copy_directory(&self, _from: &Path, to: &Path, _what: Contents) -> Result<CopiedFiles> {
         // Were this killed here, nobody would take what is left for a workspace.
         let name = to.file_name().unwrap().to_str().unwrap();
         assert!(name.starts_with(".rift-") && name.ends_with(".partial"));
@@ -1102,4 +1102,268 @@ fn run(path: &Path, args: &[&str]) {
             .unwrap()
             .success()
     );
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// Copies one half of the source before `meanwhile`, and the other after it.
+struct BusySourceStrategy {
+    meanwhile: fn(&Path),
+}
+
+impl Strategy for BusySourceStrategy {
+    fn copy_directory(&self, from: &Path, to: &Path, what: Contents) -> Result<CopiedFiles> {
+        TestStrategy.copy_directory(from, to, what)?;
+        (self.meanwhile)(from);
+        fs::copy(from.join("two.txt"), to.join("two.txt"))?;
+        let _ = fs::copy(from.join("new.txt"), to.join("new.txt"));
+        Ok(CopiedFiles::new())
+    }
+}
+
+#[test]
+fn a_task_starts_from_a_commit_whatever_happens_in_the_root_meanwhile() {
+    fn pull(root: &Path) {
+        for name in ["one.txt", "two.txt", "new.txt"] {
+            fs::write(root.join(name), "newer").unwrap();
+        }
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "newer"]);
+    }
+    fn edit(root: &Path) {
+        for name in ["one.txt", "two.txt", "new.txt"] {
+            fs::write(root.join(name), "unsaved").unwrap();
+        }
+    }
+    for (meanwhile, expected) in [(pull as fn(&Path), "newer"), (edit, "older")] {
+        let temp = TempDir::new().unwrap();
+        let source = source(&temp);
+        git(&source, &["init", "-q"]);
+        for name in ["one.txt", "two.txt"] {
+            fs::write(source.join(name), "older").unwrap();
+        }
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-qm", "older"]);
+        let mut manager = Manager::with_strategy(
+            temp.path().join("registry.sqlite"),
+            Box::new(BusySourceStrategy { meanwhile }),
+        )
+        .unwrap();
+        manager.init(&source).unwrap();
+
+        let task = manager
+            .create_task(
+                create_input(source.clone(), "task"),
+                CreateOptions::default(),
+            )
+            .unwrap();
+
+        assert_eq!(git(&task, &["status", "--porcelain"]), "");
+        for name in ["one.txt", "two.txt"] {
+            assert_eq!(fs::read_to_string(task.join(name)).unwrap(), expected);
+        }
+        assert_eq!(task.join("new.txt").exists(), expected == "newer");
+        // What was not committed is where it was written.
+        let root = fs::read_to_string(source.join("one.txt")).unwrap();
+        assert_eq!(
+            root,
+            if expected == "newer" {
+                "newer"
+            } else {
+                "unsaved"
+            }
+        );
+    }
+}
+
+#[test]
+fn a_task_from_a_changed_root_is_refused_before_anything_is_copied() {
+    let temp = TempDir::new().unwrap();
+    let source = source(&temp);
+    git(&source, &["init", "-q"]);
+    git(&source, &["add", "."]);
+    git(&source, &["commit", "-qm", "base"]);
+    fs::create_dir(source.join("dist")).unwrap();
+    fs::write(source.join("dist/new"), "ignored by nobody").unwrap();
+    assert!(task::check_root(&source, true).is_ok());
+    assert!(task::check_root(&source, false).is_err());
+    fs::write(source.join("file.txt"), "unsaved").unwrap();
+    // That one would fail in another way.
+    let mut manager = Manager::with_strategy(
+        temp.path().join("registry.sqlite"),
+        Box::new(FailureStrategy),
+    )
+    .unwrap();
+    manager.init(&source).unwrap();
+    let error = manager
+        .create_task(
+            create_input(source.clone(), "task"),
+            CreateOptions::default(),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("uncommitted changes"), "{error}");
+}
+
+#[test]
+fn a_task_starts_without_the_directories_that_the_project_leaves_out() {
+    let temp = TempDir::new().unwrap();
+    let source = source(&temp);
+    git(&source, &["init", "-q", "-b", "main"]);
+    let left_out = "vendor/.repos/one.txt";
+    for name in [left_out, "vendor/kept.txt", "src/vendor/.repos/kept.txt"] {
+        fs::create_dir_all(source.join(name).parent().unwrap()).unwrap();
+        fs::write(source.join(name), "text").unwrap();
+    }
+    let config = "version = 1\n[tasks]\nleave_out = [\"vendor/.repos\"]\n";
+    fs::write(source.join(".rift.toml"), config).unwrap();
+    git(&source, &["add", "."]);
+    git(&source, &["commit", "-qm", "base"]);
+    let mut manager = manager(&temp);
+    manager.init(&source).unwrap();
+
+    let input = || create_input(source.clone(), "task");
+    let task = manager
+        .create_task(input(), CreateOptions::default())
+        .unwrap();
+    assert!(!task.join("vendor/.repos").exists());
+    assert!(task.join("vendor/kept.txt").exists());
+    assert!(task.join("src/vendor/.repos/kept.txt").exists());
+    assert_eq!(git(&task, &["status", "--porcelain"]), "");
+    assert_eq!(git(&task, &["show", &format!("HEAD:{left_out}")]), "text");
+
+    // Commits of either side keep it, and so does what the root changes there.
+    fs::write(task.join("file.txt"), "mine").unwrap();
+    git(&task, &["commit", "-qam", "mine"]);
+    fs::write(source.join(left_out), "newer").unwrap();
+    git(&source, &["commit", "-qam", "newer"]);
+    git(
+        &task,
+        &[
+            "pull",
+            "-q",
+            "--no-rebase",
+            "--no-edit",
+            source.to_str().unwrap(),
+            "main",
+        ],
+    );
+    assert_eq!(git(&task, &["show", &format!("HEAD:{left_out}")]), "newer");
+    assert!(!task.join("vendor/.repos").exists());
+    git(&task, &["sparse-checkout", "disable"]);
+    assert_eq!(fs::read_to_string(task.join(left_out)).unwrap(), "newer");
+    assert_eq!(git(&task, &["status", "--porcelain"]), "");
+
+    // A copy that is no task, or a full one, has it.
+    let options = create_options(CopyMode::All, HookMode::Run);
+    let full = Create::new(source.clone()).named("full");
+    let full = manager.create_task(full, options).unwrap();
+    let snapshot = manager
+        .create(create_input(source.clone(), "snapshot"))
+        .unwrap();
+    for copy in [full, snapshot] {
+        assert!(copy.join(left_out).exists());
+        assert_eq!(git(&copy, &["status", "--porcelain"]), "");
+    }
+}
+
+/// Git in the copy would work on the source's files.
+#[cfg(unix)]
+#[test]
+fn a_task_that_would_change_the_root_is_refused() {
+    fn worktree(root: &Path) {
+        git(root, &["config", "core.worktree", root.to_str().unwrap()]);
+    }
+    fn packed_refs(root: &Path) {
+        git(root, &["update-ref", "refs/t3/one", "HEAD"]);
+        git(root, &["pack-refs", "--all"]);
+        move_out(root, ".git/packed-refs");
+    }
+    fn index(root: &Path) {
+        move_out(root, ".git/index");
+    }
+    fn git_directory(root: &Path) {
+        move_out(root, ".git");
+    }
+    fn common_directory(root: &Path) {
+        let git_directory = root.join(".git");
+        fs::write(
+            git_directory.join("commondir"),
+            git_directory.to_str().unwrap(),
+        )
+        .unwrap();
+    }
+    fn task_file(root: &Path) {
+        fs::write(root.join(".git/rift-task"), "mine").unwrap();
+        move_out(root, ".git/rift-task");
+    }
+    fn move_out(root: &Path, name: &str) {
+        let moved = root.parent().unwrap().join("moved");
+        fs::rename(root.join(name), &moved).unwrap();
+        std::os::unix::fs::symlink(moved, root.join(name)).unwrap();
+    }
+    fn state(root: &Path) -> (String, String, Vec<u8>) {
+        (
+            git(root, &["for-each-ref"]) + &git(root, &["symbolic-ref", "HEAD"]),
+            git(root, &["config", "--list", "--local"]),
+            fs::read(root.join(".git/index")).unwrap(),
+        )
+    }
+    /// A file appears in the root when its files are copied already.
+    struct NewFileStrategy;
+    impl Strategy for NewFileStrategy {
+        fn copy_directory(&self, from: &Path, to: &Path, what: Contents) -> Result<CopiedFiles> {
+            let copied = TestStrategy.copy_directory(from, to, what)?;
+            fs::write(from.join("new.txt"), "unsaved")?;
+            Ok(copied)
+        }
+    }
+    let sources = [
+        worktree as fn(&Path),
+        packed_refs,
+        index,
+        git_directory,
+        common_directory,
+        task_file,
+    ];
+    for (prepare, copy_mode) in sources
+        .into_iter()
+        .flat_map(|source| [(source, CopyMode::Filtered), (source, CopyMode::All)])
+    {
+        let temp = TempDir::new().unwrap();
+        let source = source(&temp);
+        git(&source, &["init", "-q"]);
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-qm", "base"]);
+        prepare(&source);
+        let mut manager = Manager::with_strategy(
+            temp.path().join("registry.sqlite"),
+            Box::new(NewFileStrategy),
+        )
+        .unwrap();
+        manager.init(&source).unwrap();
+        let before = state(&source);
+        let input = create_input(source.clone(), "task");
+        let error = manager
+            .create_task(input, create_options(copy_mode, HookMode::Run))
+            .unwrap_err();
+        assert!(matches!(error, Error::UnsafeGit(_)), "{error}");
+        assert!(before == state(&source));
+        assert_eq!(
+            fs::read_to_string(source.join("new.txt")).unwrap(),
+            "unsaved"
+        );
+    }
 }

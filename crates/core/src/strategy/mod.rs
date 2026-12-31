@@ -1,8 +1,9 @@
-use crate::{CopyMode, InitProgress, Result};
 #[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]
 use crate::{Error, filter::CopyFilter};
-use std::fs;
-use std::path::Path;
+use crate::{InitProgress, Result};
+use std::collections::HashMap;
+use std::fs::{self, Metadata};
+use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "macos")]
 mod apfs;
@@ -13,8 +14,21 @@ mod linux;
 #[cfg(target_os = "linux")]
 mod reflink;
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Contents<'a> {
+    All,
+    /// Without artifacts and these directories.
+    Filtered {
+        leave_out: &'a [PathBuf],
+    },
+}
+
+/// The state of source files just after their contents were read, if the
+/// strategy opened them: a path may lead to another file a moment later.
+pub(crate) type CopiedFiles = HashMap<PathBuf, Metadata>;
+
 pub(crate) trait Strategy {
-    fn copy_directory(&self, from: &Path, to: &Path, mode: CopyMode) -> Result<()>;
+    fn copy_directory(&self, from: &Path, to: &Path, what: Contents) -> Result<CopiedFiles>;
 
     fn initialize_directory(
         &self,
@@ -53,7 +67,7 @@ struct UnsupportedStrategy;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl Strategy for UnsupportedStrategy {
-    fn copy_directory(&self, _from: &Path, _to: &Path, _mode: CopyMode) -> Result<()> {
+    fn copy_directory(&self, _from: &Path, _to: &Path, _what: Contents) -> Result<CopiedFiles> {
         Err(Error::CowUnavailable(
             "no copy-on-write strategy has been implemented for this platform".into(),
         ))
@@ -82,15 +96,18 @@ pub(crate) struct TestStrategy;
 
 #[cfg(test)]
 impl Strategy for TestStrategy {
-    fn copy_directory(&self, from: &Path, to: &Path, mode: CopyMode) -> Result<()> {
+    fn copy_directory(&self, from: &Path, to: &Path, what: Contents) -> Result<CopiedFiles> {
         fs::create_dir(to)?;
-        let filter = CopyFilter::for_source(from)?;
+        let filter = match what {
+            Contents::All => CopyFilter::default(),
+            Contents::Filtered { leave_out } => CopyFilter::for_source(from, leave_out)?,
+        };
         for entry in walkdir::WalkDir::new(from)
             .min_depth(1)
             .follow_links(false)
             .into_iter()
             .filter_entry(|entry| {
-                mode == CopyMode::All
+                matches!(what, Contents::All)
                     || entry
                         .path()
                         .strip_prefix(from)
@@ -114,7 +131,7 @@ impl Strategy for TestStrategy {
             }
             fs::copy(entry.path(), destination)?;
         }
-        Ok(())
+        Ok(CopiedFiles::new())
     }
 }
 
@@ -123,7 +140,7 @@ pub(crate) struct FailureStrategy;
 
 #[cfg(test)]
 impl Strategy for FailureStrategy {
-    fn copy_directory(&self, _from: &Path, _to: &Path, _mode: CopyMode) -> Result<()> {
+    fn copy_directory(&self, _from: &Path, _to: &Path, _what: Contents) -> Result<CopiedFiles> {
         Err(Error::CowUnavailable("test failure".into()))
     }
 }
