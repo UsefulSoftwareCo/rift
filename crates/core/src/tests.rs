@@ -1464,6 +1464,26 @@ fn a_task_takes_the_remote_that_the_clone_names() {
     assert_eq!(commit_of(&created, "HEAD"), commit_of(&remote, "main"));
     assert_ne!(commit_of(&created, "HEAD"), commit_of(&upstream, "main"));
 
+    // `land` knows only origin, which is somebody else's here, even while both
+    // remotes have the same commits.
+    git(&upstream, &["fetch", "-q", from, "+main:main"]);
+    git(&created, &["config", "user.name", "Test"]);
+    git(&created, &["config", "user.email", "test@example.org"]);
+    git(&created, &["commit", "-qm", "mine", "--allow-empty"]);
+    let error = manager.land(&created, None).unwrap_err().to_string();
+    assert!(error.contains("rift.remote"), "{error}");
+    assert_eq!(commit_of(&upstream, "main"), commit_of(&remote, "main"));
+
+    // It may be the only one.
+    git(&root, &["remote", "remove", "origin"]);
+    let created = task(&mut manager, &root, "without-origin");
+    assert_eq!(commit_of(&created, "HEAD"), commit_of(&remote, "main"));
+    git(&created, &["config", "user.name", "Test"]);
+    git(&created, &["config", "user.email", "test@example.org"]);
+    git(&created, &["commit", "-qm", "mine", "--allow-empty"]);
+    assert!(manager.land(&created, None).is_err());
+    assert!(created.exists());
+
     // A name that is wrong is no reason to take another remote.
     git(&root, &["config", "rift.remote", "gone"]);
     let created = task(&mut manager, &root, "other");
@@ -1487,6 +1507,169 @@ fn a_task_from_a_root_with_work_of_its_own_starts_there() {
     assert_eq!(commit_of(&created, "HEAD"), own);
     assert_eq!(commit_of(&root, "HEAD"), own);
     assert!(!root.join("added.txt").exists());
+}
+
+#[test]
+fn asking_the_remote_changes_no_branch_of_ours() {
+    let temp = TempDir::new().unwrap();
+    let (root, remote, mut manager) = behind(&temp);
+    git(&root, &["branch", "own"]);
+    git(&root, &["branch", "only-here"]);
+    let own = commit_of(&root, "own");
+    let key = "remote.origin.fetch";
+    git(&root, &["config", key, "+refs/heads/main:refs/heads/own"]);
+    git(
+        &root,
+        &["config", "--add", key, "+refs/heads/*:refs/heads/*"],
+    );
+    git(&root, &["config", "fetch.prune", "true"]);
+    let created = task(&mut manager, &root, "task");
+    assert_eq!(commit_of(&created, "HEAD"), commit_of(&remote, "main"));
+    for name in ["own", "only-here", "main"] {
+        assert_eq!(commit_of(&root, name), own);
+    }
+}
+
+#[test]
+fn a_task_asks_which_branch_is_the_default_one() {
+    let temp = TempDir::new().unwrap();
+    let (root, remote, mut manager) = behind(&temp);
+    let newest = commit_of(&remote, "main");
+    git(&remote, &["branch", "feature", "main"]);
+    let forget = || git(&root, &["remote", "set-head", "origin", "--delete"]);
+
+    forget();
+    let created = task(&mut manager, &root, "from-main");
+    assert_eq!(commit_of(&created, "HEAD"), newest);
+
+    forget();
+    git(&root, &["switch", "-q", "-c", "feature"]);
+    let created = task(&mut manager, &root, "from-feature");
+    assert_eq!(commit_of(&created, "HEAD"), commit_of(&root, "HEAD"));
+}
+
+/// As `core.sshCommand`: runs what Git asks for here, but only `limit` times.
+#[cfg(unix)]
+fn answers(temp: &TempDir, limit: u32) -> String {
+    let calls = temp.path().join("calls");
+    fs::write(&calls, "").unwrap();
+    let calls = calls.display();
+    format!(
+        "f() {{ echo x >>'{calls}'; [ $(wc -l <'{calls}') -le {limit} ] || exec sleep 600; \
+         for last; do :; done; eval \"$last\"; }}; f"
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn a_partial_clone_does_not_wait_for_files_that_do_not_come() {
+    let temp = TempDir::new().unwrap();
+    let (root, remote, manager) = behind(&temp);
+    drop(manager);
+    fs::remove_dir_all(&root).unwrap();
+    git(&remote, &["config", "uploadpack.allowFilter", "true"]);
+    git(
+        &remote,
+        &["config", "uploadpack.allowAnySHA1InWant", "true"],
+    );
+    let url = format!("ssh://nowhere{}", remote.display());
+    fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    git(&root, &["config", "ssh.variant", "ssh"]);
+    git(&root, &["config", "core.sshCommand", &answers(&temp, 99)]);
+    git(&root, &["remote", "add", "origin", &url]);
+    let filter = ["fetch", "-q", "--filter=blob:none", "origin"];
+    git(&root, &filter);
+    git(&root, &["remote", "set-head", "origin", "main"]);
+    git(&root, &["reset", "-q", "--hard", "origin/main~1"]);
+    let registry = temp.path().join("partial.sqlite");
+    let mut manager = Manager::with_strategy(registry, Box::new(TestStrategy)).unwrap();
+    manager.init(&root).unwrap();
+
+    // It says which commit is the newest, but not what is in it.
+    git(&root, &["config", "core.sshCommand", &answers(&temp, 1)]);
+    let started = std::time::Instant::now();
+    let created = task(&mut manager, &root, "task");
+    let took = started.elapsed().as_secs();
+    assert!((4..30).contains(&took), "{took} s");
+    let calls = fs::read_to_string(temp.path().join("calls")).unwrap();
+    assert_eq!(calls.lines().count(), 2);
+    assert_eq!(commit_of(&created, "HEAD"), commit_of(&root, "HEAD"));
+
+    git(&root, &["config", "core.sshCommand", &answers(&temp, 99)]);
+    let created = task(&mut manager, &root, "other");
+    assert_eq!(commit_of(&created, "HEAD"), commit_of(&remote, "main"));
+}
+
+#[cfg(unix)]
+#[test]
+fn helpers_of_a_failed_fetch_neither_delay_a_task_nor_go_on() {
+    let temp = TempDir::new().unwrap();
+    let (root, _, mut manager) = behind(&temp);
+    let pid = temp.path().join("pid");
+    let helper = "trap '' TERM; while :; do sleep 1; done";
+    // Once it fails at once, once it never answers. The helper ignores both.
+    for (name, then) in [("fails", "exit 1"), ("hangs", "wait")] {
+        let ssh = format!(
+            "sh -c \"{helper}\" & echo $! >'{}'; {then} #",
+            pid.display()
+        );
+        git(&root, &["config", "core.sshCommand", &ssh]);
+        git(&root, &["remote", "set-url", "origin", "ssh://nowhere/x"]);
+        let started = std::time::Instant::now();
+        let created = task(&mut manager, &root, name);
+        assert_eq!(commit_of(&created, "HEAD"), commit_of(&root, "HEAD"));
+        assert!(started.elapsed().as_secs() < 30);
+        assert_ends(&pid);
+    }
+}
+
+/// The process whose number is in the file is gone, or goes now.
+#[cfg(unix)]
+fn assert_ends(pid: &Path) {
+    let pid = fs::read_to_string(pid).unwrap().trim().parse().unwrap();
+    // SAFETY: signal 0 only asks whether the process is there.
+    let is_there = || unsafe { libc::kill(pid, 0) == 0 };
+    for _ in 0..500 {
+        if !is_there() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("a helper goes on after its task exists");
+}
+
+#[test]
+fn a_task_leaves_out_what_the_commit_it_starts_from_names() {
+    let temp = TempDir::new().unwrap();
+    let (root, _, mut manager) = behind(&temp);
+    let other = temp.path().join("other");
+    let names = |name: &str| format!("version = 1\n[tasks]\nleave_out = [\"{name}\"]\n");
+    for name in ["one", "two"] {
+        fs::create_dir(other.join(name)).unwrap();
+        fs::write(other.join(name).join("file"), name).unwrap();
+    }
+    fs::write(other.join(".rift.toml"), names("one")).unwrap();
+    advance(&temp, "leaves out one");
+    let created = task(&mut manager, &root, "first");
+    assert!(!created.join("one").exists());
+    assert!(created.join("two/file").exists());
+
+    // The root leaves out one, and the newest commit the other.
+    git(&root, &["merge", "-q", "--ff-only", "origin/main"]);
+    fs::write(other.join(".rift.toml"), names("two")).unwrap();
+    advance(&temp, "leaves out two");
+    let created = task(&mut manager, &root, "second");
+    assert!(created.join("one/file").exists());
+    assert!(!created.join("two").exists());
+
+    // Settings that cannot be read are no reason to fail either.
+    fs::write(other.join(".rift.toml"), "version = 99").unwrap();
+    advance(&temp, "wrong settings");
+    let created = task(&mut manager, &root, "third");
+    assert_eq!(commit_of(&created, "HEAD"), commit_of(&root, "HEAD"));
+    assert!(!created.join("one").exists());
+    assert!(created.join("two/file").exists());
 }
 
 #[test]
@@ -1521,18 +1704,7 @@ fn a_task_does_not_need_the_remote() {
     assert!((4..30).contains(&took), "{took} s");
     assert_eq!(commit_of(&created, "HEAD"), known);
     #[cfg(unix)]
-    {
-        let pid = fs::read_to_string(pid).unwrap().trim().parse().unwrap();
-        // SAFETY: signal 0 only asks whether the process is there.
-        let is_there = || unsafe { libc::kill(pid, 0) == 0 };
-        for _ in 0..500 {
-            if !is_there() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(!is_there(), "the fetch goes on after its task exists");
-    }
+    assert_ends(&pid);
     git(&root, &["remote", "set-url", "origin", &address]);
 }
 

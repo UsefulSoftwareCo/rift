@@ -259,10 +259,14 @@ impl Manager {
         if task {
             task::check_root(&from, work)?;
         }
-        let leave_out = match work && !task::is_sparse(&from)? {
-            true => config.leave_out(),
-            false => &[],
+        let settings = match work && options.hook_mode == HookMode::Run {
+            true => Some(task::Settings {
+                leave_out: (!task::is_sparse(&from)?).then(|| config.leave_out()),
+            }),
+            false => None,
         };
+        let leave_out = settings.and_then(|settings| settings.leave_out);
+        let leave_out = leave_out.unwrap_or_default();
 
         // A copy that is killed halfway must not look like a workspace, so it
         // gets its name only when it is complete.
@@ -304,10 +308,10 @@ impl Manager {
             if git.is_repository() {
                 git::hide_marker(&partial)?;
                 if task {
-                    let started = task::start(&partial, name.as_str(), leave_out, work, &newest)?;
+                    let started = task::start(&partial, name.as_str(), settings, work, &newest)?;
                     note = started.note;
-                    if started.moved && options.hook_mode == HookMode::Run {
-                        hooks = config::Config::load(&partial)?.postcreate().to_vec();
+                    if let Some(config) = started.config {
+                        hooks = config.postcreate().to_vec();
                     }
                 } else {
                     git::detach_destination(&partial)?;

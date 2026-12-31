@@ -1,8 +1,8 @@
 //! New tasks start from the newest default branch, also where nobody has
 //! updated the root for days. The remote is asked while the files are copied,
 //! so that this costs little time. In the root only Git's own record of the
-//! remote branch changes (`refs/remotes/`), as with any `git fetch`: its files
-//! and branches are what others work with, and copy at this moment.
+//! remote branch changes (`refs/remotes/`): its files and branches are what
+//! others work with, and copy at this moment.
 
 use crate::task::{branch, run};
 use std::path::{Path, PathBuf};
@@ -11,10 +11,6 @@ use std::time::{Duration, Instant};
 
 /// How long a task may wait for the remote, counted from the start of the copy.
 const PATIENCE: Duration = Duration::from_secs(5);
-
-/// Give up on a connection that stands still, instead of waiting for it.
-pub(crate) const NO_STALLING: [&str; 4] =
-    ["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=5"];
 
 /// Where a task is to start.
 pub(crate) enum Newest {
@@ -35,17 +31,36 @@ pub(crate) enum Newest {
 
 pub(crate) struct Fetch {
     root: PathBuf,
+    remote: String,
     branch: String,
-    label: String,
     known: Option<String>,
-    child: Child,
+    fetch: Running,
+    /// Asks which branch is the default one, if Git has not recorded it.
+    ask: Option<Running>,
     started: Instant,
+}
+
+/// The remote that new work comes from and goes to: a setting of the clone.
+pub(crate) fn remote(dir: &Path) -> String {
+    run(dir, &["config", "--get", "rift.remote"]).unwrap_or_else(|_| "origin".to_owned())
+}
+
+/// What the remote called its default branch when Git last asked for it.
+fn default_branch(dir: &Path, remote: &str) -> Option<String> {
+    let start = format!("refs/remotes/{remote}/");
+    let head = run(dir, &["symbolic-ref", "--quiet", &format!("{start}HEAD")]).ok()?;
+    Some(head.strip_prefix(&start)?.to_owned())
 }
 
 /// The remote's branch as Git recorded it last.
 fn recorded(dir: &Path, label: &str) -> Option<String> {
     let name = format!("refs/remotes/{label}");
     run(dir, &["rev-parse", "--verify", "--quiet", &name]).ok()
+}
+
+/// The reason for a root that is not on the default branch.
+pub(crate) fn elsewhere(branch: &str, default: &str) -> String {
+    format!("the main checkout is on {branch}, not on {default}")
 }
 
 /// Asks the remote for its newest commits, without waiting for them.
@@ -57,8 +72,7 @@ pub(crate) fn fetch(root: &Path) -> Result<Fetch, Newest> {
     if remotes.is_empty() {
         return Err(Newest::Root(None));
     }
-    let remote =
-        run(root, &["config", "--get", "rift.remote"]).unwrap_or_else(|_| "origin".to_owned());
+    let remote = remote(root);
     if !remotes.lines().any(|name| name == remote) {
         return stay(format!(
             "there is no remote {remote}; name the right one with `git config rift.remote NAME` in the main checkout"
@@ -67,49 +81,36 @@ pub(crate) fn fetch(root: &Path) -> Result<Fetch, Newest> {
     let Ok(branch) = branch(root) else {
         return Err(Newest::Root(None));
     };
-    // What the remote called its default branch when it was cloned.
-    let head = format!("refs/remotes/{remote}/HEAD");
-    let default = run(root, &["symbolic-ref", "--quiet", &head]).ok();
-    let default = default
-        .as_deref()
-        .and_then(|name| name.strip_prefix(&format!("refs/remotes/{remote}/")));
-    if let Some(default) = default.filter(|default| *default != branch) {
-        return stay(format!(
-            "the main checkout is on {branch}, not on {default}"
-        ));
+    let default = default_branch(root, &remote);
+    if let Some(default) = default.as_ref().filter(|default| **default != branch) {
+        return stay(elsewhere(&branch, default));
     }
     let label = format!("{remote}/{branch}");
     let known = recorded(root, &label);
-    let mut command = Command::new("git");
-    command
-        .current_dir(root)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_COMMON_DIR")
-        // Nobody sits here to answer a question.
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env_remove("GIT_ASKPASS")
-        .env_remove("SSH_ASKPASS")
-        .args(["-c", "core.askPass="])
-        .args(NO_STALLING)
+    let mut fetch = git_with_remote(root);
+    fetch
         // Others may record the same branch at the same moment.
         .args(["-c", "core.filesRefLockTimeout=2000"])
         .args(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head"])
         .args(["--no-recurse-submodules", "--no-auto-maintenance"])
+        // Only the ref below: the clone's settings may name branches of ours.
+        .args(["--refmap=", "--no-prune"])
         .arg(&remote)
-        .arg(format!("+refs/heads/{branch}:refs/remotes/{label}"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    end_with_us(&mut command);
-    match command.spawn() {
-        Ok(child) => Ok(Fetch {
+        .arg(format!("+refs/heads/{branch}:refs/remotes/{label}"));
+    let mut ask = git_with_remote(root);
+    ask.args(["remote", "set-head", &remote, "--auto"]);
+    let started = (|| {
+        let ask = default.is_none().then(|| Running::start(ask)).transpose()?;
+        Ok::<_, std::io::Error>((Running::start(fetch)?, ask))
+    })();
+    match started {
+        Ok((fetch, ask)) => Ok(Fetch {
             root: root.to_owned(),
+            remote,
             branch,
-            label,
             known,
-            child,
+            fetch,
+            ask,
             started: Instant::now(),
         }),
         Err(error) => stay(format!("Git did not start: {error}")),
@@ -119,68 +120,152 @@ pub(crate) fn fetch(root: &Path) -> Result<Fetch, Newest> {
 impl Fetch {
     /// Waits for the rest of the answer, if [`PATIENCE`] allows.
     pub(crate) fn finish(mut self) -> Newest {
-        let status = loop {
-            match self.child.try_wait() {
-                Ok(None) if self.started.elapsed() < PATIENCE => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Ok(status) => break status,
-                Err(_) => break None,
-            }
-        };
-        let recorded = recorded(&self.root, &self.label);
+        let deadline = self.started + PATIENCE;
+        let label = format!("{}/{}", self.remote, self.branch);
+        let fetched = self.fetch.succeeds_by(deadline);
+        if let Some(ask) = &mut self.ask {
+            ask.succeeds_by(deadline);
+        }
+        let recorded = recorded(&self.root, &label);
         let changed = recorded != self.known;
         // If the record changed meanwhile, somebody else's fetch was quicker,
         // and Git refused to write over it. That one is as new.
-        let problem = match status {
+        let problem = match fetched {
             _ if changed => None,
-            Some(status) if status.success() => None,
-            Some(_) => {
-                let reason = self.complaint();
-                Some(format!("{} could not be fetched ({reason})", self.label))
+            Some(true) => None,
+            Some(false) => {
+                let reason = self.fetch.complaint();
+                Some(format!("{label} could not be fetched ({reason})"))
             }
             None => Some(format!(
-                "{} did not answer within {} s",
-                self.label,
+                "{label} did not answer within {} s",
                 PATIENCE.as_secs()
             )),
         };
-        match recorded {
-            None => Newest::Root(problem),
+        match default_branch(&self.root, &self.remote) {
+            Some(default) if default != self.branch => {
+                Newest::Root(Some(elsewhere(&self.branch, &default)))
+            }
+            None => Newest::Root(Some(problem.unwrap_or_else(|| {
+                format!("{} did not name its default branch", self.remote)
+            }))),
+            Some(_) if recorded.is_none() => Newest::Root(problem),
             Some(_) => Newest::Remote {
-                branch: std::mem::take(&mut self.branch),
-                label: std::mem::take(&mut self.label),
+                branch: self.branch,
+                label,
                 problem,
                 changed,
             },
         }
     }
+}
 
-    /// The last thing Git said, for a process that has ended.
-    fn complaint(&mut self) -> String {
-        let mut said = String::new();
-        if let Some(mut stderr) = self.child.stderr.take() {
-            let _ = std::io::Read::read_to_string(&mut stderr, &mut said);
+/// Git for work that may need the remote: here nobody answers a question.
+pub(crate) fn git_with_remote(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .current_dir(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_ASKPASS")
+        .env_remove("SSH_ASKPASS")
+        .args(["-c", "core.askPass="])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    command
+}
+
+/// A process that ends together with its helpers when this value goes away,
+/// unless it succeeded. Until then its process group is certainly its own.
+pub(crate) struct Running {
+    child: Child,
+    succeeded: Option<bool>,
+}
+
+impl Running {
+    pub(crate) fn start(mut command: Command) -> std::io::Result<Self> {
+        end_with_us(&mut command);
+        let child = command.spawn()?;
+        Ok(Self {
+            child,
+            succeeded: None,
+        })
+    }
+
+    /// Nothing if it is not done in time.
+    pub(crate) fn succeeds_by(&mut self, deadline: Instant) -> Option<bool> {
+        loop {
+            self.succeeded = self.result();
+            if self.succeeded.is_some() || Instant::now() >= deadline {
+                return self.succeeded;
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Looks, but lets the system keep the process: as long as it does, nobody
+    /// else gets the number of its group.
+    #[cfg(unix)]
+    fn result(&mut self) -> Option<bool> {
+        // SAFETY: `info` is plain data that the call fills in. It stays zero
+        // while the process runs.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let how = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+            if libc::waitid(libc::P_PID, self.child.id(), &mut info, how) != 0 {
+                return Some(false);
+            }
+            (info.si_signo != 0).then(|| info.si_code == libc::CLD_EXITED && info.si_status() == 0)
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn result(&mut self) -> Option<bool> {
+        match self.child.try_wait() {
+            Ok(status) => status.map(|status| status.success()),
+            Err(_) => Some(false),
+        }
+    }
+
+    /// The last thing it said until now. A helper may still hold its stderr
+    /// open, so this never waits for the end of it.
+    fn complaint(&mut self) -> String {
+        let mut said = Vec::new();
+        #[cfg(unix)]
+        if let Some(mut stderr) = self.child.stderr.take() {
+            use std::os::fd::AsRawFd;
+            // SAFETY: it only sets a flag of a descriptor that is open here.
+            unsafe { libc::fcntl(stderr.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+            let _ = std::io::Read::read_to_end(&mut stderr, &mut said);
+        }
+        let said = String::from_utf8_lossy(&said);
         let last = said.lines().rev().find(|line| !line.trim().is_empty());
         last.unwrap_or("Git gave no reason").trim().to_owned()
     }
 }
 
-impl Drop for Fetch {
-    /// Nothing goes on after the task exists, or could not be created.
+impl Drop for Running {
     fn drop(&mut self) {
-        if !matches!(self.child.try_wait(), Ok(None)) {
-            return;
-        }
         #[cfg(unix)]
-        // SAFETY: the child is not reaped yet, so this is still its group.
-        unsafe {
-            // With this signal Git removes its unfinished files and locks.
-            libc::kill(-(self.child.id() as libc::pid_t), libc::SIGTERM);
+        if self.succeeded != Some(true) {
+            let group = -(self.child.id() as libc::pid_t);
+            // With the first signal Git removes its unfinished files and locks.
+            // The second one is for helpers that do not listen.
+            // SAFETY: the child is not reaped yet, so this is still its group.
+            unsafe { libc::kill(group, libc::SIGTERM) };
+            self.succeeds_by(Instant::now() + Duration::from_secs(1));
+            unsafe { libc::kill(group, libc::SIGKILL) };
+            self.succeeds_by(Instant::now() + Duration::from_secs(1));
         }
         #[cfg(not(unix))]
-        let _ = self.child.kill();
+        if self.succeeded.is_none() {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.try_wait();
     }
 }
 

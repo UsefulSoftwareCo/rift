@@ -1,9 +1,11 @@
-use crate::newest::{NO_STALLING, Newest};
+use crate::config::Config;
+use crate::newest::{self, Newest, Running};
 use crate::{Error, Manager, Result, filter, git};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 #[derive(Serialize, Deserialize)]
 struct Task {
@@ -158,9 +160,7 @@ fn choose(dir: &Path, target: &str, here: &str, newest: &Newest) -> (Option<Stri
     };
     // Somebody may have switched the root after the fetch began.
     if target != branch {
-        return stay(&format!(
-            "the main checkout is on {target}, not on {branch}"
-        ));
+        return stay(&newest::elsewhere(target, branch));
     }
     let count = |from: &str, to: &str| {
         let range = format!("{from}..{to}");
@@ -191,12 +191,23 @@ fn choose(dir: &Path, target: &str, here: &str, newest: &Newest) -> (Option<Stri
     (Some(tip), note)
 }
 
+/// How long the files of a newer commit may take. A partial clone gets them from
+/// the remote only now, and a filter may have reasons of its own to wait.
+fn patience(dir: &Path) -> Duration {
+    let partial = ["config", "--get-regexp", r"^remote\..*\.promisor$"];
+    Duration::from_secs(if run(dir, &partial).is_ok() { 5 } else { 60 })
+}
+
+/// Makes `dir` what `commit` says, and nothing else.
 fn check_out(dir: &Path, commit: &str) -> Result<()> {
-    // A partial clone gets missing files here.
-    run(
-        dir,
-        &[&NO_STALLING[..], &["reset", "--quiet", "--hard", commit]].concat(),
-    )?;
+    let mut reset = newest::git_with_remote(dir);
+    // Nobody reads what a filter may write there, however much it is.
+    reset.stderr(Stdio::null());
+    reset.args(["reset", "--quiet", "--hard", commit]);
+    let deadline = Instant::now() + patience(dir);
+    if Running::start(reset)?.succeeds_by(deadline) != Some(true) {
+        return Err(refuse(&format!("{commit} could not be checked out")));
+    }
     run(dir, &["clean", "--quiet", "-ffd"])?;
     if !changes(dir)?.is_empty() {
         return Err(refuse(&format!("{commit} does not check out cleanly")));
@@ -204,18 +215,59 @@ fn check_out(dir: &Path, commit: &str) -> Result<()> {
     Ok(())
 }
 
+/// Which directories the next checkout leaves out.
+fn set_left_out(dir: &Path, leave_out: &[PathBuf]) -> Result<()> {
+    let patterns = leave_out
+        .iter()
+        .map(|directory| format!("!/{}/\n", directory.display()))
+        .collect::<String>();
+    fs::write(
+        dir.join(".git/info/sparse-checkout"),
+        format!("/*\n{patterns}"),
+    )?;
+    run(dir, &["config", "core.sparseCheckoutCone", "false"])?;
+    run(dir, &["config", "core.sparseCheckout", "true"])?;
+    Ok(())
+}
+
+/// Brings the task from the root's commit to `tip`, with what `tip` itself says
+/// about tasks. Returns that, if the project's settings count.
+fn advance(dir: &Path, tip: &str, settings: Option<Settings>) -> Result<Option<Config>> {
+    check_out(dir, tip)?;
+    let Some(settings) = settings else {
+        return Ok(None);
+    };
+    let config = Config::load(dir)?;
+    if settings
+        .leave_out
+        .is_some_and(|before| before != config.leave_out())
+    {
+        set_left_out(dir, config.leave_out())?;
+        check_out(dir, tip)?;
+    }
+    Ok(Some(config))
+}
+
+/// What the root's `.rift.toml` says, where it counts.
+#[derive(Clone, Copy)]
+pub(super) struct Settings<'a> {
+    /// Nothing if the root is a sparse checkout with its own choice.
+    pub leave_out: Option<&'a [PathBuf]>,
+}
+
 pub(super) struct Started {
-    /// Whether it has another commit than the root.
-    pub moved: bool,
+    /// The settings of the commit, if that is not the root's.
+    pub config: Option<Config>,
     /// One line for the user, or nothing.
     pub note: String,
 }
 
-/// `dir` is a copy without `leave_out` of a root that was clean before.
+/// `dir` is a copy of a root that was clean before, without what `settings`
+/// leave out.
 pub(super) fn start(
     dir: &Path,
     name: &str,
-    leave_out: &[PathBuf],
+    settings: Option<Settings>,
     shares_objects: bool,
     newest: &Newest,
 ) -> Result<Started> {
@@ -223,19 +275,13 @@ pub(super) fn start(
         branch: name.to_owned(),
         target: branch(dir)?,
         start: head(dir)?,
-        publish: has_origin(dir)?,
+        // A clone may have another remote only. Then `land` refuses.
+        publish: run(dir, &["remote"])?.lines().any(|name| name == "origin"),
     };
+    let leave_out = settings.and_then(|settings| settings.leave_out);
+    let leave_out = leave_out.unwrap_or_default();
     if !leave_out.is_empty() {
-        let patterns = leave_out
-            .iter()
-            .map(|directory| format!("!/{}/\n", directory.display()))
-            .collect::<String>();
-        fs::write(
-            dir.join(".git/info/sparse-checkout"),
-            format!("/*\n{patterns}"),
-        )?;
-        run(dir, &["config", "core.sparseCheckoutCone", "false"])?;
-        run(dir, &["config", "core.sparseCheckout", "true"])?;
+        set_left_out(dir, leave_out)?;
     }
     if shares_objects {
         // Tidying up is for the root. Here it would write all objects again,
@@ -246,19 +292,29 @@ pub(super) fn start(
     run(dir, &["switch", "--no-track", "-c", name])?;
     let (tip, mut note) = choose(dir, &task.target, &task.start, newest);
     let mut moved = false;
+    let mut config = None;
     if let Some(tip) = tip {
-        match check_out(dir, &tip) {
-            Ok(()) => {
+        match advance(dir, &tip, settings) {
+            Ok(found) => {
                 // As in a root that somebody has just updated.
                 let target = format!("refs/heads/{}", task.target);
                 run(dir, &["update-ref", &target, &tip])?;
                 task.start = tip;
                 moved = true;
+                config = found;
             }
-            Err(_) => {
+            Err(error) => {
+                let error = error.to_string();
+                let reason = error.lines().next().unwrap_or_default();
                 note = format!(
-                    "{tip} could not be checked out; the task starts from the main checkout's commit"
+                    "the newest commit cannot be used ({reason}); the task starts from the main checkout's commit"
                 );
+                // Nobody else is in the copy: that lock is from the attempt.
+                let _ = fs::remove_file(dir.join(".git/index.lock"));
+                if settings.is_some_and(|settings| settings.leave_out.is_some()) && is_sparse(dir)?
+                {
+                    set_left_out(dir, leave_out)?;
+                }
                 run(dir, &["reset", "--quiet", "--hard", &task.start])?;
             }
         }
@@ -272,7 +328,7 @@ pub(super) fn start(
     clean(dir, name)?;
     let data = toml::to_string(&task).map_err(|e| refuse(&e.to_string()))?;
     fs::write(dir.join(".git/rift-task"), data)?;
-    Ok(Started { moved, note })
+    Ok(Started { config, note })
 }
 
 fn import(dir: &Path, source: &Path, commit: &str) -> Result<()> {
@@ -347,6 +403,11 @@ impl Manager {
             }
             clean(&dir, &task.branch)?;
             clean(root, &task.target)?;
+            if task.publish && newest::remote(root) != "origin" {
+                return Err(refuse(
+                    "land publishes to origin, but `git config rift.remote` names another remote",
+                ));
+            }
             if has_origin(root)? != task.publish {
                 return Err(refuse("origin changed since task creation"));
             }
