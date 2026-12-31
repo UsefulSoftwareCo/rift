@@ -1542,6 +1542,23 @@ fn a_task_asks_which_branch_is_the_default_one() {
     let created = task(&mut manager, &root, "from-main");
     assert_eq!(commit_of(&created, "HEAD"), newest);
 
+    // Nothing of this remote is known yet, as after `git remote add`.
+    git(&root, &["remote", "rename", "origin", "fork"]);
+    let refs = git(
+        &root,
+        &["for-each-ref", "--format=%(refname)", "refs/remotes"],
+    );
+    for name in refs.lines() {
+        git(&root, &["update-ref", "--no-deref", "-d", name]);
+    }
+    git(&root, &["config", "rift.remote", "fork"]);
+    let created = task(&mut manager, &root, "first-fetch");
+    assert_eq!(commit_of(&created, "HEAD"), newest);
+    let head = git(&root, &["symbolic-ref", "refs/remotes/fork/HEAD"]);
+    assert_eq!(head.trim(), "refs/remotes/fork/main");
+    git(&root, &["config", "--unset", "rift.remote"]);
+    git(&root, &["remote", "rename", "fork", "origin"]);
+
     forget();
     git(&root, &["switch", "-q", "-c", "feature"]);
     let created = task(&mut manager, &root, "from-feature");
@@ -1657,11 +1674,16 @@ fn a_task_leaves_out_what_the_commit_it_starts_from_names() {
 
     // The root leaves out one, and the newest commit the other.
     git(&root, &["merge", "-q", "--ff-only", "origin/main"]);
+    fs::write(root.join(".git/info/exclude"), "/.rift\n*.local\n").unwrap();
+    fs::write(root.join("two/data.local"), "ignored").unwrap();
+    fs::write(root.join("data.local"), "ignored").unwrap();
     fs::write(other.join(".rift.toml"), names("two")).unwrap();
     advance(&temp, "leaves out two");
     let created = task(&mut manager, &root, "second");
     assert!(created.join("one/file").exists());
     assert!(!created.join("two").exists());
+    assert!(created.join("data.local").exists());
+    assert!(root.join("two/data.local").exists());
 
     // Settings that cannot be read are no reason to fail either.
     fs::write(other.join(".rift.toml"), "version = 99").unwrap();

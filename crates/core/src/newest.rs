@@ -52,6 +52,13 @@ fn default_branch(dir: &Path, remote: &str) -> Option<String> {
     Some(head.strip_prefix(&start)?.to_owned())
 }
 
+/// The branch in what `git ls-remote --symref REMOTE HEAD` prints.
+fn advertised_branch(answer: &str) -> Option<String> {
+    let mut lines = answer.lines();
+    let name = lines.find_map(|line| line.strip_prefix("ref: ")?.strip_suffix("\tHEAD"))?;
+    Some(name.strip_prefix("refs/heads/")?.to_owned())
+}
+
 /// The remote's branch as Git recorded it last.
 fn recorded(dir: &Path, label: &str) -> Option<String> {
     let name = format!("refs/remotes/{label}");
@@ -98,7 +105,8 @@ pub(crate) fn fetch(root: &Path) -> Result<Fetch, Newest> {
         .arg(&remote)
         .arg(format!("+refs/heads/{branch}:refs/remotes/{label}"));
     let mut ask = git_with_remote(root);
-    ask.args(["remote", "set-head", &remote, "--auto"]);
+    ask.args(["ls-remote", "--quiet", "--symref", &remote, "HEAD"]);
+    ask.stdout(Stdio::piped());
     let started = (|| {
         let ask = default.is_none().then(|| Running::start(ask)).transpose()?;
         Ok::<_, std::io::Error>((Running::start(fetch)?, ask))
@@ -123,9 +131,10 @@ impl Fetch {
         let deadline = self.started + PATIENCE;
         let label = format!("{}/{}", self.remote, self.branch);
         let fetched = self.fetch.succeeds_by(deadline);
-        if let Some(ask) = &mut self.ask {
-            ask.succeeds_by(deadline);
-        }
+        let advertised = self.ask.as_mut().and_then(|ask| {
+            ask.succeeds_by(deadline)?;
+            advertised_branch(&ask.answer())
+        });
         let recorded = recorded(&self.root, &label);
         let changed = recorded != self.known;
         // If the record changed meanwhile, somebody else's fetch was quicker,
@@ -142,7 +151,13 @@ impl Fetch {
                 PATIENCE.as_secs()
             )),
         };
-        match default_branch(&self.root, &self.remote) {
+        if let Some(default) = &advertised {
+            // As `git clone` does, so that the next task need not ask again.
+            let start = format!("refs/remotes/{}/", self.remote);
+            let (head, name) = (format!("{start}HEAD"), format!("{start}{default}"));
+            let _ = run(&self.root, &["symbolic-ref", &head, &name]);
+        }
+        match advertised.or_else(|| default_branch(&self.root, &self.remote)) {
             Some(default) if default != self.branch => {
                 Newest::Root(Some(elsewhere(&self.branch, &default)))
             }
@@ -231,21 +246,32 @@ impl Running {
         }
     }
 
-    /// The last thing it said until now. A helper may still hold its stderr
-    /// open, so this never waits for the end of it.
+    fn answer(&mut self) -> String {
+        self.child.stdout.take().map(until_now).unwrap_or_default()
+    }
+
+    /// The last thing it said.
     fn complaint(&mut self) -> String {
-        let mut said = Vec::new();
-        #[cfg(unix)]
-        if let Some(mut stderr) = self.child.stderr.take() {
-            use std::os::fd::AsRawFd;
-            // SAFETY: it only sets a flag of a descriptor that is open here.
-            unsafe { libc::fcntl(stderr.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
-            let _ = std::io::Read::read_to_end(&mut stderr, &mut said);
-        }
-        let said = String::from_utf8_lossy(&said);
+        let said = self.child.stderr.take().map(until_now).unwrap_or_default();
         let last = said.lines().rev().find(|line| !line.trim().is_empty());
         last.unwrap_or("Git gave no reason").trim().to_owned()
     }
+}
+
+/// What a process has written. A helper may still hold the pipe open, so this
+/// never waits for the end of it.
+#[cfg(unix)]
+fn until_now(mut pipe: impl std::io::Read + std::os::fd::AsRawFd) -> String {
+    let mut said = Vec::new();
+    // SAFETY: it only sets a flag of a descriptor that is open here.
+    unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+    let _ = pipe.read_to_end(&mut said);
+    String::from_utf8_lossy(&said).into_owned()
+}
+
+#[cfg(not(unix))]
+fn until_now(_: impl std::io::Read) -> String {
+    String::new()
 }
 
 impl Drop for Running {

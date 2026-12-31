@@ -244,6 +244,11 @@ fn advance(dir: &Path, tip: &str, settings: Option<Settings>) -> Result<Option<C
     {
         set_left_out(dir, config.leave_out())?;
         check_out(dir, tip)?;
+        // The copy may have ignored files in there, from the root.
+        for directory in config.leave_out() {
+            let directory = directory.to_string_lossy();
+            run(dir, &["clean", "--quiet", "-ffdx", "--", &directory])?;
+        }
     }
     Ok(Some(config))
 }
