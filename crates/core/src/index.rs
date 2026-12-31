@@ -307,7 +307,7 @@ mod tests {
         run(
             "cp",
             &source,
-            &["-a", ".git/objects/.", "../copy/.git/objects"],
+            &["-an", ".git/objects/.", "../copy/.git/objects"],
         );
         refresh(&copy, &copied, started).unwrap();
         assert_eq!(run("git", &copy, &["diff", "--name-only"]), "file\n");
