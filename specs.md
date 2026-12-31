@@ -56,6 +56,8 @@ Default excluded artifacts are matched at any depth and include `node_modules`, 
 
 Creating many small files at once is what a copy costs on a busy filesystem, so a copy makes as few changes to it as it can: several files at a time, and small files (up to 64 KiB) are written instead of sharing their blocks, except with `copyAll`. Git's index gets the new inode numbers and change times of the files that are still what Git read in the source, so Git does not read them all again.
 
+On Linux, the command `rift create` runs in the control group of the systemd user service `rift-create.service`, if there is one, so that a machine can give creations more processor weight. It returns to its own group before hooks run, and ends if its parent ends meanwhile. The library never does this.
+
 A task (`rift create <name>`) starts from the source's commit:
 
 - The source must have no uncommitted changes; that is checked before anything is copied. If others commit, pull or edit there while it is copied, the task still gets exactly the files of its commit, and their work stays in the source.

@@ -9,6 +9,7 @@ mod index;
 mod marker;
 mod name;
 mod parallel;
+pub mod priority;
 mod registry;
 mod strategy;
 mod task;

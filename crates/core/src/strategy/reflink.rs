@@ -125,6 +125,22 @@ fn clone_tree(from: &Path, to: &Path, filter: &CopyFilter, small: Small) -> Resu
             Ok(fs::create_dir(to.join(&directory.path))?)
         })?;
     }
+    // A directory takes one new file at a time. So the first file of each comes
+    // first, then the second of each, and so on.
+    let mut in_directory = HashMap::new();
+    let mut turns = files
+        .into_iter()
+        .map(|file| {
+            let next = in_directory
+                .entry(file.path.parent().map(Path::to_path_buf))
+                .or_insert(0);
+            *next += 1;
+            (*next, file)
+        })
+        .collect::<Vec<_>>();
+    turns.sort_by_key(|(turn, _)| *turn);
+    let files = turns.into_iter().map(|(_, file)| file).collect::<Vec<_>>();
+
     let copied = Mutex::new(CopiedFiles::new());
     parallel::each(&files, |file| {
         let (source, copy) = (from.join(&file.path), to.join(&file.path));
