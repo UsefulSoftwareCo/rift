@@ -1297,6 +1297,18 @@ fn a_task_that_would_change_the_root_is_refused() {
     fn git_directory(root: &Path) {
         move_out(root, ".git");
     }
+    fn common_directory(root: &Path) {
+        let git_directory = root.join(".git");
+        fs::write(
+            git_directory.join("commondir"),
+            git_directory.to_str().unwrap(),
+        )
+        .unwrap();
+    }
+    fn task_file(root: &Path) {
+        fs::write(root.join(".git/rift-task"), "mine").unwrap();
+        move_out(root, ".git/rift-task");
+    }
     fn move_out(root: &Path, name: &str) {
         let moved = root.parent().unwrap().join("moved");
         fs::rename(root.join(name), &moved).unwrap();
@@ -1318,7 +1330,18 @@ fn a_task_that_would_change_the_root_is_refused() {
             Ok(copied)
         }
     }
-    for prepare in [worktree as fn(&Path), packed_refs, index, git_directory] {
+    let sources = [
+        worktree as fn(&Path),
+        packed_refs,
+        index,
+        git_directory,
+        common_directory,
+        task_file,
+    ];
+    for (prepare, copy_mode) in sources
+        .into_iter()
+        .flat_map(|source| [(source, CopyMode::Filtered), (source, CopyMode::All)])
+    {
         let temp = TempDir::new().unwrap();
         let source = source(&temp);
         git(&source, &["init", "-q"]);
@@ -1334,7 +1357,7 @@ fn a_task_that_would_change_the_root_is_refused() {
         let before = state(&source);
         let input = create_input(source.clone(), "task");
         let error = manager
-            .create_task(input, CreateOptions::default())
+            .create_task(input, create_options(copy_mode, HookMode::Run))
             .unwrap_err();
         assert!(matches!(error, Error::UnsafeGit(_)), "{error}");
         assert!(before == state(&source));

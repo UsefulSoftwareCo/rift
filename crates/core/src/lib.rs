@@ -281,6 +281,9 @@ impl Manager {
                 };
                 git_copy::copy(&from.join(".git"), &git_directory, scope)?;
             }
+            if task {
+                task::check_independent(&partial)?;
+            }
             #[cfg(unix)]
             index::refresh(&partial, &copied, started)?;
             marker::write(&partial, &id)?;

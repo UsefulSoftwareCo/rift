@@ -69,19 +69,28 @@ fn changes(dir: &Path) -> Result<Vec<String>> {
     Ok(changes.map(str::to_owned).collect())
 }
 
-/// Git works where its configuration says, which a copy has from its source. So
-/// this comes before anything that changes files in the copy.
-fn is_independent(dir: &Path) -> Result<()> {
-    let paths = run(dir, &["rev-parse", "--show-toplevel", "--absolute-git-dir"])?;
+/// Git works where its files say, and a copy has those from its source. So this
+/// comes before anything that writes to the copy.
+pub(super) fn check_independent(dir: &Path) -> Result<()> {
     let git_dir = dir.join(".git");
-    let mut paths = paths.lines();
-    let mut is = |path: &Path| paths.next().is_some_and(|found| Path::new(found) == path);
-    if is(dir) && is(&git_dir) && fs::canonicalize(&git_dir)? == git_dir {
-        return Ok(());
+    let args = ["rev-parse", "--path-format=absolute", "--show-toplevel"];
+    let directories = ["--absolute-git-dir", "--git-common-dir"];
+    let found = run(dir, &[&args[..], &directories].concat())?;
+    if !found.lines().map(Path::new).eq([dir, &git_dir, &git_dir])
+        || fs::canonicalize(&git_dir)? != git_dir
+    {
+        return Err(refuse(
+            "a copy of this repository would work on its files; see core.worktree and .git",
+        ));
     }
-    Err(refuse(
-        "a copy of this repository would not be independent of it; see core.worktree and .git",
-    ))
+    for entry in walkdir::WalkDir::new(&git_dir) {
+        let entry = entry?;
+        if entry.path_is_symlink() && !entry.path().starts_with(git_dir.join("hooks")) {
+            let name = entry.path().strip_prefix(dir).unwrap_or(entry.path());
+            return Err(refuse(&format!("{} is a symbolic link", name.display())));
+        }
+    }
+    Ok(())
 }
 
 fn at_branch(dir: &Path, expected: &str) -> Result<()> {
@@ -143,7 +152,6 @@ pub(super) fn start(
         start: head(dir)?,
         publish: has_origin(dir)?,
     };
-    is_independent(dir)?;
     if !leave_out.is_empty() {
         let patterns = leave_out
             .iter()
