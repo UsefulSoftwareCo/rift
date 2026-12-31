@@ -279,6 +279,7 @@ fn run() -> Result<()> {
                     HookMode::Run
                 });
             let cwd = std::env::current_dir()?;
+            rift::priority::raise();
             let destination = match from {
                 Some(arg)
                     if name.is_none()

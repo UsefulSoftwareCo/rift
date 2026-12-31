@@ -11,6 +11,7 @@ pub(crate) fn run_postcreate(
     id: &RiftId,
     parent_id: &RiftId,
 ) -> Result<()> {
+    crate::priority::restore();
     steps
         .iter()
         .map(Postcreate::run)
