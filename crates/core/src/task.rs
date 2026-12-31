@@ -1,3 +1,4 @@
+use crate::newest::{NO_STALLING, Newest};
 use crate::{Error, Manager, Result, filter, git};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -16,7 +17,7 @@ fn refuse(message: &str) -> Error {
     Error::UnsafeGit(message.into())
 }
 
-fn run(dir: &Path, args: &[&str]) -> Result<String> {
+pub(super) fn run(dir: &Path, args: &[&str]) -> Result<String> {
     let result = Command::new("git")
         .current_dir(dir)
         .env_remove("GIT_DIR")
@@ -45,7 +46,7 @@ fn head(dir: &Path) -> Result<String> {
     run(dir, &["rev-parse", "--verify", "HEAD"])
 }
 
-fn branch(dir: &Path) -> Result<String> {
+pub(super) fn branch(dir: &Path) -> Result<String> {
     run(dir, &["symbolic-ref", "--short", "HEAD"])
 }
 
@@ -139,14 +140,86 @@ pub(super) fn is_sparse(root: &Path) -> Result<bool> {
     Ok(run(root, &[&sparse[..], &["core.sparseCheckout"]].concat())? == "true")
 }
 
+/// Which newer commit the task gets, and what to tell the user about it.
+fn choose(dir: &Path, target: &str, here: &str, newest: &Newest) -> (Option<String>, String) {
+    let stay = |reason: &str| {
+        let note = format!("{reason}; the task starts from the main checkout's commit");
+        (None, note)
+    };
+    let (branch, label, problem) = match newest {
+        Newest::Root(None) => return (None, String::new()),
+        Newest::Root(Some(reason)) => return stay(reason),
+        Newest::Remote {
+            branch,
+            label,
+            problem,
+            ..
+        } => (branch, label, problem),
+    };
+    // Somebody may have switched the root after the fetch began.
+    if target != branch {
+        return stay(&format!(
+            "the main checkout is on {target}, not on {branch}"
+        ));
+    }
+    let count = |from: &str, to: &str| {
+        let range = format!("{from}..{to}");
+        run(dir, &["rev-list", "--count", &range]).map(|count| count.parse().unwrap_or(0))
+    };
+    let tracking = format!("refs/remotes/{label}");
+    // The copy's own record belongs to the same moment as its other branches.
+    let found = run(dir, &["rev-parse", "--verify", &tracking])
+        .and_then(|tip| Ok((count(&tip, here)?, count(here, &tip)?, tip)));
+    let (own, new, tip): (u64, u64, String) = match found {
+        Ok(found) => found,
+        Err(_) => return stay(&format!("the history of {label} could not be read")),
+    };
+    if own > 0 {
+        return stay(&format!(
+            "the main checkout has commits that {label} lacks ({own})"
+        ));
+    }
+    let known = problem
+        .as_ref()
+        .map(|problem| format!("{problem}; the task starts from the last known {label}"));
+    if new == 0 {
+        return (None, known.unwrap_or_default());
+    }
+    let from = known.unwrap_or_else(|| format!("the task starts from the newest {label}"));
+    let commits = if new == 1 { "commit" } else { "commits" };
+    let note = format!("{from}, {new} {commits} after the main checkout");
+    (Some(tip), note)
+}
+
+fn check_out(dir: &Path, commit: &str) -> Result<()> {
+    // A partial clone gets missing files here.
+    run(
+        dir,
+        &[&NO_STALLING[..], &["reset", "--quiet", "--hard", commit]].concat(),
+    )?;
+    run(dir, &["clean", "--quiet", "-ffd"])?;
+    if !changes(dir)?.is_empty() {
+        return Err(refuse(&format!("{commit} does not check out cleanly")));
+    }
+    Ok(())
+}
+
+pub(super) struct Started {
+    /// Whether it has another commit than the root.
+    pub moved: bool,
+    /// One line for the user, or nothing.
+    pub note: String,
+}
+
 /// `dir` is a copy without `leave_out` of a root that was clean before.
 pub(super) fn start(
     dir: &Path,
     name: &str,
     leave_out: &[PathBuf],
     shares_objects: bool,
-) -> Result<()> {
-    let task = Task {
+    newest: &Newest,
+) -> Result<Started> {
+    let mut task = Task {
         branch: name.to_owned(),
         target: branch(dir)?,
         start: head(dir)?,
@@ -171,7 +244,26 @@ pub(super) fn start(
     }
     // This also marks in the index what is left out.
     run(dir, &["switch", "--no-track", "-c", name])?;
-    if !changes(dir)?.is_empty() {
+    let (tip, mut note) = choose(dir, &task.target, &task.start, newest);
+    let mut moved = false;
+    if let Some(tip) = tip {
+        match check_out(dir, &tip) {
+            Ok(()) => {
+                // As in a root that somebody has just updated.
+                let target = format!("refs/heads/{}", task.target);
+                run(dir, &["update-ref", &target, &tip])?;
+                task.start = tip;
+                moved = true;
+            }
+            Err(_) => {
+                note = format!(
+                    "{tip} could not be checked out; the task starts from the main checkout's commit"
+                );
+                run(dir, &["reset", "--quiet", "--hard", &task.start])?;
+            }
+        }
+    }
+    if !moved && !changes(dir)?.is_empty() {
         // Somebody committed or pulled in the root while it was copied: some
         // files are older or newer than the commit.
         run(dir, &["reset", "--quiet", "--hard"])?;
@@ -180,7 +272,7 @@ pub(super) fn start(
     clean(dir, name)?;
     let data = toml::to_string(&task).map_err(|e| refuse(&e.to_string()))?;
     fs::write(dir.join(".git/rift-task"), data)?;
-    Ok(())
+    Ok(Started { moved, note })
 }
 
 fn import(dir: &Path, source: &Path, commit: &str) -> Result<()> {
@@ -278,10 +370,13 @@ impl Manager {
             ));
         }
         let before = head(root)?;
-        if run(root, &["merge-base", &before, &task.start])? != task.start {
-            return Err(refuse("the root no longer contains the starting commit"));
-        }
         let tip = latest(root, &task, &before)?;
+        // The task may have started from a newer commit than the root's.
+        if run(root, &["merge-base", &tip, &task.start])? != task.start {
+            return Err(refuse(
+                "the default branch no longer contains the starting commit",
+            ));
+        }
         import(&dir, root, &tip)?;
         // Keep both histories. A conflict is resolved and committed in the task.
         run(

@@ -56,6 +56,8 @@ rift land
 
 A new single-component name starts a task. An existing path selects a source workspace as before. If a directory already has the name you want, choose a different task name. Without shell integration, use `cd "$(rift create parser-fix)"` and `cd "$(rift land)"`.
 
+A task starts from the newest default branch of `origin`, even if your checkout is behind; the checkout itself stays as it is. If your own remote has another name, as in a fork, run `git config rift.remote fork` once in the checkout. Without network the task starts from what the checkout knows.
+
 `land` checks the root branch against the default advertised by `origin`, fetches that branch and merges its latest commits into the task. To check the integrated tree before pushing, use `rift land --check 'cargo test'`. A normal push publishes only the default branch. The root checkout then fast-forwards and Rift moves the task into its trash. In a repository with no remotes, the original root branch is the target and everything stays local.
 
 Commit your work first. Dirty checkouts, child rifts, a changed branch or unpushed root commits block landing. Resolve and commit merge conflicts in the task, then run `rift land` again. If checks or a push fail, the task remains available. If the push succeeded but local cleanup failed, the commit is already published. Fix the reported issue and retry. Use your usual PR workflow wherever review is required.

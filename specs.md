@@ -65,6 +65,12 @@ A task (`rift create <name>`) starts from the source's commit:
 - It leaves out what only the source needs: reflogs, stashes, linked worktrees, `refs/t3/` and T3 Code's checkpoint indexes, and unfinished object files.
 - It leaves out the directories that the project names under `[tasks]`, as a Git sparse checkout, so commits, merges and `git status` treat them as unchanged. `git sparse-checkout disable` brings them into the task. A source that is a sparse checkout itself passes on its own choice instead.
 - With `copyAll` it leaves out nothing.
+- It starts from the newest default branch of the remote, even if nobody has updated the source for days. The remote is asked while the files are copied, for at most 5 seconds from then on. In the source this changes only `refs/remotes/<remote>/<branch>` and Git's objects, like any `git fetch`: its files, index and own branches stay as they are, so another creation at the same moment is not disturbed. The task's own copy of the default branch moves with it, and postcreate hooks are those of the commit it starts from.
+  - The remote is the one that `git config rift.remote` names in the source, otherwise `origin`. It is a setting of the clone, because the same repository can have different remotes on another machine. A name that does not exist is reported, never replaced by another remote.
+  - If the remote does not answer in time or at all, the task starts from what the source knew of that branch.
+  - The task starts from the source's own commit if the source is on another branch than the remote's default branch, has commits that the remote lacks, or if the newest commit cannot be checked out.
+  - One line on stderr says which commit it became, unless the source was up to date. None of this makes a creation fail.
+  - A source without remotes, `copyAll`, and copies that are not tasks stay at the commit of the source, and ask nobody.
 
 ```toml
 version = 1

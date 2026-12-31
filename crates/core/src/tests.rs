@@ -1367,3 +1367,239 @@ fn a_task_that_would_change_the_root_is_refused() {
         );
     }
 }
+
+/// A root whose remote `origin` got another commit since, by somebody else.
+fn behind(temp: &TempDir) -> (PathBuf, PathBuf, Manager) {
+    let source = source(temp);
+    git(&source, &["init", "-q", "-b", "main"]);
+    git(&source, &["add", "."]);
+    git(&source, &["commit", "-qm", "old"]);
+    let remote = temp.path().join("remote.git");
+    let (from, to) = (source.to_str().unwrap(), remote.to_str().unwrap());
+    git(temp.path(), &["clone", "-q", "--bare", from, to]);
+    git(&source, &["remote", "add", "origin", to]);
+    git(&source, &["fetch", "-q", "origin"]);
+    git(&source, &["remote", "set-head", "origin", "main"]);
+    let mut manager = manager(temp);
+    manager.init(&source).unwrap();
+    advance(temp, "newer");
+    (source, remote, manager)
+}
+
+fn advance(temp: &TempDir, contents: &str) {
+    let other = temp.path().join("other");
+    if !other.exists() {
+        let remote = temp.path().join("remote.git");
+        let (from, to) = (remote.to_str().unwrap(), other.to_str().unwrap());
+        git(temp.path(), &["clone", "-q", from, to]);
+    }
+    fs::write(other.join("file.txt"), contents).unwrap();
+    fs::write(other.join("added.txt"), contents).unwrap();
+    git(&other, &["add", "."]);
+    git(&other, &["commit", "-qm", contents]);
+    git(&other, &["push", "-q", "origin", "HEAD:main"]);
+}
+
+fn task(manager: &mut Manager, root: &Path, name: &str) -> PathBuf {
+    let input = create_input(root.to_owned(), name);
+    let task = manager
+        .create_task(input, CreateOptions::default())
+        .unwrap();
+    assert_eq!(git(&task, &["status", "--porcelain"]), "");
+    assert_eq!(
+        git(&task, &["branch", "--show-current"]).trim(),
+        name,
+        "a task is on its own branch"
+    );
+    task
+}
+
+fn commit_of(dir: &Path, name: &str) -> String {
+    git(dir, &["rev-parse", name]).trim().to_owned()
+}
+
+#[test]
+fn a_task_starts_from_the_newest_default_branch_and_lands_from_there() {
+    let temp = TempDir::new().unwrap();
+    let (root, remote, mut manager) = behind(&temp);
+    let old = commit_of(&root, "HEAD");
+    let newest = commit_of(&remote, "main");
+
+    let first = task(&mut manager, &root, "first");
+
+    assert_eq!(commit_of(&first, "HEAD"), newest);
+    assert_eq!(commit_of(&first, "main"), newest);
+    assert_eq!(fs::read_to_string(first.join("file.txt")).unwrap(), "newer");
+    assert!(first.join("added.txt").exists());
+    // Others work in the root and copy it at this moment.
+    assert_eq!(commit_of(&root, "HEAD"), old);
+    assert_eq!(fs::read_to_string(root.join("file.txt")).unwrap(), "hello");
+    assert_eq!(git(&root, &["status", "--porcelain"]), "");
+
+    fs::write(first.join("mine.txt"), "mine").unwrap();
+    git(&first, &["config", "user.name", "Test"]);
+    git(&first, &["config", "user.email", "test@example.org"]);
+    git(&first, &["add", "."]);
+    git(&first, &["commit", "-qm", "mine"]);
+    let mine = commit_of(&first, "HEAD");
+    manager.land(&first, None).unwrap();
+    assert_eq!(commit_of(&remote, "main"), mine);
+    assert_eq!(commit_of(&root, "HEAD"), mine);
+}
+
+#[test]
+fn a_task_takes_the_remote_that_the_clone_names() {
+    let temp = TempDir::new().unwrap();
+    let (root, remote, mut manager) = behind(&temp);
+    // As in a fork: `origin` has newer commits too, but they are not ours.
+    let upstream = temp.path().join("upstream.git");
+    git(&root, &["remote", "rename", "origin", "fork"]);
+    let (from, to) = (remote.to_str().unwrap(), upstream.to_str().unwrap());
+    git(temp.path(), &["clone", "-q", "--bare", from, to]);
+    git(&root, &["remote", "add", "origin", to]);
+    git(&root, &["config", "rift.remote", "fork"]);
+    advance(&temp, "ours");
+
+    let created = task(&mut manager, &root, "task");
+    assert_eq!(commit_of(&created, "HEAD"), commit_of(&remote, "main"));
+    assert_ne!(commit_of(&created, "HEAD"), commit_of(&upstream, "main"));
+
+    // A name that is wrong is no reason to take another remote.
+    git(&root, &["config", "rift.remote", "gone"]);
+    let created = task(&mut manager, &root, "other");
+    assert_eq!(commit_of(&created, "HEAD"), commit_of(&root, "HEAD"));
+}
+
+#[test]
+fn a_task_from_a_root_with_work_of_its_own_starts_there() {
+    let temp = TempDir::new().unwrap();
+    let (root, _, mut manager) = behind(&temp);
+    git(&root, &["switch", "-q", "-c", "feature"]);
+    let created = task(&mut manager, &root, "from-feature");
+    assert_eq!(commit_of(&created, "HEAD"), commit_of(&root, "feature"));
+
+    git(&root, &["switch", "-q", "main"]);
+    fs::write(root.join("own.txt"), "own").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "own"]);
+    let own = commit_of(&root, "HEAD");
+    let created = task(&mut manager, &root, "from-own");
+    assert_eq!(commit_of(&created, "HEAD"), own);
+    assert_eq!(commit_of(&root, "HEAD"), own);
+    assert!(!root.join("added.txt").exists());
+}
+
+#[test]
+fn a_task_does_not_need_the_remote() {
+    let temp = TempDir::new().unwrap();
+    let (root, remote, mut manager) = behind(&temp);
+    let known = commit_of(&remote, "main");
+    let address = remote.to_str().unwrap().to_owned();
+    let away = temp.path().join("away.git");
+
+    // Nothing is known of a newer commit yet.
+    fs::rename(&remote, &away).unwrap();
+    let created = task(&mut manager, &root, "down");
+    assert_eq!(commit_of(&created, "HEAD"), commit_of(&root, "HEAD"));
+
+    // The root's record of the remote is as new as it gets.
+    fs::rename(&away, &remote).unwrap();
+    git(&root, &["fetch", "-q", "origin"]);
+    fs::rename(&remote, &away).unwrap();
+    let created = task(&mut manager, &root, "down-again");
+    assert_eq!(commit_of(&created, "HEAD"), known);
+
+    // A remote that never answers.
+    fs::rename(&away, &remote).unwrap();
+    let pid = temp.path().join("pid");
+    let ssh = format!("echo $$ >'{}'; exec sleep 600 #", pid.display());
+    git(&root, &["config", "core.sshCommand", &ssh]);
+    git(&root, &["remote", "set-url", "origin", "ssh://nowhere/x"]);
+    let started = std::time::Instant::now();
+    let created = task(&mut manager, &root, "silent");
+    let took = started.elapsed().as_secs();
+    assert!((4..30).contains(&took), "{took} s");
+    assert_eq!(commit_of(&created, "HEAD"), known);
+    #[cfg(unix)]
+    {
+        let pid = fs::read_to_string(pid).unwrap().trim().parse().unwrap();
+        // SAFETY: signal 0 only asks whether the process is there.
+        let is_there = || unsafe { libc::kill(pid, 0) == 0 };
+        for _ in 0..500 {
+            if !is_there() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!is_there(), "the fetch goes on after its task exists");
+    }
+    git(&root, &["remote", "set-url", "origin", &address]);
+}
+
+#[test]
+fn a_snapshot_or_an_exact_copy_stays_at_the_commit_of_its_source() {
+    let temp = TempDir::new().unwrap();
+    let (root, _, mut manager) = behind(&temp);
+    let state = |root: &Path| git(root, &["for-each-ref"]);
+    let before = state(&root);
+    let snapshot = manager
+        .create(create_input(root.clone(), "snapshot"))
+        .unwrap();
+    let exact = create_options(CopyMode::All, HookMode::Run);
+    let exact = manager
+        .create_task(create_input(root.clone(), "exact"), exact)
+        .unwrap();
+    for copy in [snapshot, exact] {
+        assert_eq!(commit_of(&copy, "HEAD"), commit_of(&root, "HEAD"));
+    }
+    assert_eq!(state(&root), before, "nobody asked the remote");
+}
+
+#[test]
+fn a_task_runs_the_hooks_of_the_commit_it_starts_from() {
+    let temp = TempDir::new().unwrap();
+    let (root, _, mut manager) = behind(&temp);
+    let hook = "version = 1\n[[hooks.postcreate]]\nrun = \"echo ran > hook.out\"\n";
+    fs::write(temp.path().join("other/.rift.toml"), hook).unwrap();
+    fs::write(temp.path().join("other/.gitignore"), "hook.out\n").unwrap();
+    advance(&temp, "with a hook");
+    let created = task(&mut manager, &root, "task");
+    assert!(created.join("hook.out").exists());
+}
+
+#[test]
+fn a_commit_that_does_not_check_out_is_no_reason_to_fail() {
+    let temp = TempDir::new().unwrap();
+    let (root, _, mut manager) = behind(&temp);
+    // The program that this file needs is broken here.
+    let other = temp.path().join("other");
+    fs::write(other.join(".gitattributes"), "added.txt filter=broken\n").unwrap();
+    git(&root, &["config", "filter.broken.smudge", "exit 1"]);
+    git(&root, &["config", "filter.broken.required", "true"]);
+    advance(&temp, "needs a filter");
+    let created = task(&mut manager, &root, "task");
+    assert_eq!(commit_of(&created, "HEAD"), commit_of(&root, "HEAD"));
+    assert!(!created.join("added.txt").exists());
+}
+
+#[test]
+fn tasks_created_at_the_same_moment_all_start_from_the_newest_commit() {
+    let temp = TempDir::new().unwrap();
+    let (root, remote, manager) = behind(&temp);
+    drop(manager);
+    let registry = temp.path().join("registry.sqlite");
+    std::thread::scope(|scope| {
+        for number in 0..8 {
+            let (root, registry) = (&root, &registry);
+            scope.spawn(move || {
+                let mut manager = Manager::with_strategy(registry, Box::new(TestStrategy)).unwrap();
+                task(&mut manager, root, &format!("task-{number}"));
+            });
+        }
+    });
+    let newest = commit_of(&remote, "main");
+    for number in 0..8 {
+        let created = child_path(&root, &format!("task-{number}"));
+        assert_eq!(commit_of(&created, "HEAD"), newest);
+    }
+}
