@@ -3,9 +3,9 @@
 //! Git's index says for each file what it was like when Git last read it. The
 //! files of a copy have other inode numbers and change times, so Git would
 //! read them all. This writes the new values into the copy's index, for each
-//! file that is still what Git read in the source.
+//! file whose contents came from exactly the file that Git had read.
 
-use crate::{Result, git_copy::TICK, parallel};
+use crate::{Result, git_copy::TICK, parallel, strategy::CopiedFiles};
 use std::fs::{self, Metadata};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -21,10 +21,17 @@ const HASH: usize = 20;
 /// Where an entry begins, and its path.
 type Entry = (usize, Vec<u8>);
 
-/// `from` was copied to `to` after `before`. The time of the index stays: Git
-/// reads files again that changed at that time or later.
-pub(crate) fn refresh(from: &Path, to: &Path, before: SystemTime) -> Result<()> {
+/// `copied` was read after `before`. The time of the index stays: Git reads
+/// files again that changed at that time or later.
+pub(crate) fn refresh(to: &Path, copied: &CopiedFiles, before: SystemTime) -> Result<()> {
     let path = to.join(".git/index");
+    let is = |path: &Path, kind: fn(&Metadata) -> bool| {
+        fs::symlink_metadata(path).is_ok_and(|metadata| kind(&metadata))
+    };
+    if copied.is_empty() || !is(&to.join(".git"), Metadata::is_dir) || !is(&path, Metadata::is_file)
+    {
+        return Ok(());
+    }
     let Ok(mut index) = fs::read(&path) else {
         return Ok(());
     };
@@ -40,13 +47,13 @@ pub(crate) fn refresh(from: &Path, to: &Path, before: SystemTime) -> Result<()> 
     parallel::each(&chunks, |chunk| {
         let found = chunk.iter().filter_map(|(start, name)| {
             let name = Path::new(std::ffi::OsStr::from_bytes(name));
-            let source = fs::symlink_metadata(from.join(name)).ok()?;
+            let source = copied.get(name)?;
             let copy = fs::symlink_metadata(to.join(name)).ok()?;
             let known = &index[*start..*start + STAT];
             let changed = (source.ctime() as u64, source.ctime_nsec() as u32);
-            // It was the same all the time that it was copied.
+            // It did not change while it was read either.
             let same = changed < before
-                && stat(&source) == known
+                && stat(source) == known
                 && source.mode() == copy.mode()
                 && source.size() == copy.size()
                 && (source.mtime(), source.mtime_nsec()) == (copy.mtime(), copy.mtime_nsec());
@@ -175,6 +182,18 @@ mod tests {
         String::from_utf8(output.stdout).unwrap()
     }
 
+    fn files(dir: &Path) -> CopiedFiles {
+        walkdir::WalkDir::new(dir)
+            .into_iter()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_type().is_file())
+            .map(|entry| {
+                let path = entry.path().strip_prefix(dir).unwrap();
+                (path.to_path_buf(), entry.metadata().unwrap())
+            })
+            .collect()
+    }
+
     /// What Git would have to read again. Unlike `git status`, it does not.
     fn unknown(dir: &Path) -> BTreeSet<String> {
         run("git", dir, &["diff-files", "--name-only"])
@@ -235,15 +254,16 @@ mod tests {
             let started = SystemTime::now();
             run("cp", temp.path(), &["-a", "source", "copy"]);
             let copy = temp.path().join("copy");
-            // Before Git reads the source again, as after a pull.
             fs::write(copy.join("other-copy"), "TEXT").unwrap();
-            fs::write(source.join("during"), "TEXT").unwrap();
+            // As if it had been read just after this change.
+            fs::write(source.join("during"), "text").unwrap();
             run("touch", &source, &["-r", "../time", "during"]);
+            let copied = files(&source);
             assert!(unknown(&copy).len() > 600);
             let written = fs::metadata(copy.join(".git/index")).unwrap().modified();
-            refresh(&source, &copy, started).unwrap();
+            refresh(&copy, &copied, started).unwrap();
 
-            let mut expected = ["before", "during", "hidden", "stale", "other-copy"]
+            let mut expected = ["before", "during", "hidden", "stale", "other-copy", "link"]
                 .map(str::to_owned)
                 .to_vec();
             if version == "3" {
@@ -277,6 +297,7 @@ mod tests {
         let started = SystemTime::now();
         run("cp", temp.path(), &["-a", "source", "copy"]);
         let copy = temp.path().join("copy");
+        let copied = files(&source);
         fs::write(source.join("file"), "newer").unwrap();
         // The worst case: nothing but the change time tells the two apart.
         run("touch", &source, &["-r", "../copy/file", "file"]);
@@ -288,15 +309,39 @@ mod tests {
             &source,
             &["-a", ".git/objects/.", "../copy/.git/objects"],
         );
-        refresh(&source, &copy, started).unwrap();
+        refresh(&copy, &copied, started).unwrap();
         assert_eq!(run("git", &copy, &["diff", "--name-only"]), "file\n");
+    }
+
+    /// Another directory is there while the file is read, and then the first
+    /// one again.
+    #[test]
+    fn git_sees_a_file_that_was_read_from_another_directory() {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir_all(source.join("dir")).unwrap();
+        fs::write(source.join("dir/file"), "regular").unwrap();
+        run("git", &source, &["init", "-q"]);
+        run("git", &source, &["add", "."]);
+        fs::create_dir(temp.path().join("other")).unwrap();
+        fs::write(temp.path().join("other/file"), "changed").unwrap();
+        run("touch", &source, &["-r", "dir/file", "../other/file"]);
+        std::thread::sleep(TICK * 2);
+        let started = SystemTime::now();
+        run("cp", temp.path(), &["-a", "source", "copy"]);
+        run("cp", temp.path(), &["-p", "other/file", "copy/dir/file"]);
+        let mut copied = files(&source);
+        let read = fs::metadata(temp.path().join("other/file")).unwrap();
+        copied.insert("dir/file".into(), read);
+        let copy = temp.path().join("copy");
+        refresh(&copy, &copied, started).unwrap();
+        assert_eq!(run("git", &copy, &["diff", "--name-only"]), "dir/file\n");
     }
 
     #[test]
     fn an_index_it_does_not_know_stays_as_it_is() {
         let temp = TempDir::new().unwrap();
         let dir = temp.path();
-        refresh(dir, dir, SystemTime::now()).unwrap();
         run("git", dir, &["init", "-q"]);
         fs::write(dir.join("file"), "text").unwrap();
         run("git", dir, &["add", "."]);
@@ -307,7 +352,7 @@ mod tests {
         let mut damaged = index;
         damaged[30] ^= 1;
         fs::write(dir.join(".git/index"), &damaged).unwrap();
-        refresh(dir, dir, SystemTime::now()).unwrap();
+        refresh(dir, &files(dir), SystemTime::now()).unwrap();
         assert_eq!(fs::read(dir.join(".git/index")).unwrap(), damaged);
     }
 }

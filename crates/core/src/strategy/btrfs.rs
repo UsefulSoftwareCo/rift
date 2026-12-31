@@ -1,10 +1,10 @@
-use super::Contents;
 use super::linux::{Filesystem, filesystem};
 #[cfg(test)]
 use super::reflink::c_path;
 use super::reflink::{
     MetadataTarget, copy_metadata_linux, import_directory_linux, import_directory_linux_filtered,
 };
+use super::{Contents, CopiedFiles};
 use super::{Strategy, StrategyInit};
 use crate::{Error, InitProgress, Result};
 use std::fs;
@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 pub(super) struct BtrfsStrategy;
 
 impl Strategy for BtrfsStrategy {
-    fn copy_directory(&self, from: &Path, to: &Path, what: Contents) -> Result<()> {
-        copy_directory_linux(from, to, what)
+    fn copy_directory(&self, from: &Path, to: &Path, what: Contents) -> Result<CopiedFiles> {
+        copy_directory_linux(from, to, what)?;
+        Ok(CopiedFiles::new())
     }
 
     fn initialize_directory(

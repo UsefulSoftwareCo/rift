@@ -204,6 +204,16 @@ fn list(from: &Path, scope: Scope, step: &mut Option<&mut dyn FnMut()>) -> Resul
             if entry.is_directory() {
                 directories.push(path.clone());
             }
+            // What the task then writes there would change the source.
+            if scope == Scope::Work
+                && matches!(entry.kind, Kind::Symlink(_))
+                && !path.starts_with("hooks")
+            {
+                return Err(Error::UnsafeGit(format!(
+                    "{} is a symbolic link",
+                    from.join(path).display()
+                )));
+            }
             listing.insert(path, entry);
         }
     }

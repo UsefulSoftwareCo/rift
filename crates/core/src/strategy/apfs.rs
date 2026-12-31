@@ -1,4 +1,4 @@
-use super::{Contents, Strategy};
+use super::{Contents, CopiedFiles, Strategy};
 use crate::{Error, Result, filter::CopyFilter};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -7,11 +7,12 @@ use walkdir::WalkDir;
 pub(super) struct ApfsStrategy;
 
 impl Strategy for ApfsStrategy {
-    fn copy_directory(&self, from: &Path, to: &Path, what: Contents) -> Result<()> {
+    fn copy_directory(&self, from: &Path, to: &Path, what: Contents) -> Result<CopiedFiles> {
         match what {
-            Contents::All => clone_directory_apfs(from, to),
-            Contents::Filtered { leave_out } => clone_filtered_directory_apfs(from, to, leave_out),
+            Contents::All => clone_directory_apfs(from, to)?,
+            Contents::Filtered { leave_out } => clone_filtered_directory_apfs(from, to, leave_out)?,
         }
+        Ok(CopiedFiles::new())
     }
 }
 

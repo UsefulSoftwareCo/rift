@@ -69,6 +69,21 @@ fn changes(dir: &Path) -> Result<Vec<String>> {
     Ok(changes.map(str::to_owned).collect())
 }
 
+/// Git works where its configuration says, which a copy has from its source. So
+/// this comes before anything that changes files in the copy.
+fn is_independent(dir: &Path) -> Result<()> {
+    let paths = run(dir, &["rev-parse", "--show-toplevel", "--absolute-git-dir"])?;
+    let git_dir = dir.join(".git");
+    let mut paths = paths.lines();
+    let mut is = |path: &Path| paths.next().is_some_and(|found| Path::new(found) == path);
+    if is(dir) && is(&git_dir) && fs::canonicalize(&git_dir)? == git_dir {
+        return Ok(());
+    }
+    Err(refuse(
+        "a copy of this repository would not be independent of it; see core.worktree and .git",
+    ))
+}
+
 fn at_branch(dir: &Path, expected: &str) -> Result<()> {
     if !git::check_source(dir)?.is_repository()
         || fs::canonicalize(run(dir, &["rev-parse", "--show-toplevel"])?)? != dir
@@ -91,13 +106,14 @@ fn clean(dir: &Path, expected: &str) -> Result<()> {
 }
 
 /// A task starts from a commit, so the root must have no other changes, except
-/// new artifacts, which the task does not get.
-pub(super) fn check_root(root: &Path) -> Result<()> {
+/// new artifacts if the task does not get them.
+pub(super) fn check_root(root: &Path, without_artifacts: bool) -> Result<()> {
     at_branch(root, &branch(root)?)?;
     let is_artifact = |change: &String| {
-        change
-            .strip_prefix("?? ")
-            .is_some_and(|path| filter::is_artifact(Path::new(path)))
+        without_artifacts
+            && change
+                .strip_prefix("?? ")
+                .is_some_and(|path| filter::is_artifact(Path::new(path)))
     };
     if !changes(root)?.iter().all(is_artifact) {
         return Err(refuse(&format!(
@@ -127,6 +143,7 @@ pub(super) fn start(
         start: head(dir)?,
         publish: has_origin(dir)?,
     };
+    is_independent(dir)?;
     if !leave_out.is_empty() {
         let patterns = leave_out
             .iter()
@@ -146,13 +163,13 @@ pub(super) fn start(
     }
     // This also marks in the index what is left out.
     run(dir, &["switch", "--no-track", "-c", name])?;
-    if clean(dir, name).is_err() {
+    if !changes(dir)?.is_empty() {
         // Somebody committed or pulled in the root while it was copied: some
         // files are older or newer than the commit.
         run(dir, &["reset", "--quiet", "--hard"])?;
         run(dir, &["clean", "--quiet", "-ffd"])?;
-        clean(dir, name)?;
     }
+    clean(dir, name)?;
     let data = toml::to_string(&task).map_err(|e| refuse(&e.to_string()))?;
     fs::write(dir.join(".git/rift-task"), data)?;
     Ok(())

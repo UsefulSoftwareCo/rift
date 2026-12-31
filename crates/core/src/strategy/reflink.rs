@@ -1,14 +1,15 @@
-use super::{Contents, Strategy, StrategyInit};
+use super::{Contents, CopiedFiles, Strategy, StrategyInit};
 use crate::{Error, InitProgress, Result, filter::CopyFilter, parallel};
 use std::fs::{self, Metadata};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use walkdir::WalkDir;
 
 pub(super) struct LinuxReflinkStrategy;
 
 impl Strategy for LinuxReflinkStrategy {
-    fn copy_directory(&self, from: &Path, to: &Path, what: Contents) -> Result<()> {
+    fn copy_directory(&self, from: &Path, to: &Path, what: Contents) -> Result<CopiedFiles> {
         let destination_parent = same_filesystem_parent(from, to)?;
         verify_reflinks_linux(destination_parent)?;
         match what {
@@ -74,7 +75,7 @@ fn is_gone(path: &Path) -> bool {
 /// Lists the source first. What the copy then makes of it needs no order,
 /// except that a directory comes before its contents, and has its mode and
 /// times when it is complete.
-fn clone_tree(from: &Path, to: &Path, filter: &CopyFilter, small: Small) -> Result<()> {
+fn clone_tree(from: &Path, to: &Path, filter: &CopyFilter, small: Small) -> Result<CopiedFiles> {
     use std::collections::HashMap;
     use std::os::unix::fs::MetadataExt;
 
@@ -124,16 +125,20 @@ fn clone_tree(from: &Path, to: &Path, filter: &CopyFilter, small: Small) -> Resu
             Ok(fs::create_dir(to.join(&directory.path))?)
         })?;
     }
+    let copied = Mutex::new(CopiedFiles::new());
     parallel::each(&files, |file| {
         let (source, copy) = (from.join(&file.path), to.join(&file.path));
-        let result = clone_entry(&source, &copy, &file.metadata, small);
-        if result.is_err() && is_gone(&source) {
-            return match fs::remove_file(copy) {
+        match clone_entry(&source, &copy, &file.metadata, small) {
+            Err(_) if is_gone(&source) => match fs::remove_file(copy) {
                 Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
                 _ => Ok(()),
-            };
+            },
+            Err(error) => Err(error),
+            Ok(read) => {
+                read.map(|read| copied.lock().unwrap().insert(file.path.clone(), read));
+                Ok(())
+            }
         }
-        result
     })?;
     for (first, other) in other_links {
         let (first, copy) = (to.join(first), to.join(&other));
@@ -154,23 +159,34 @@ fn clone_tree(from: &Path, to: &Path, filter: &CopyFilter, small: Small) -> Resu
             }
         })?;
     }
-    Ok(())
+    Ok(copied.into_inner().unwrap())
 }
 
-fn clone_entry(from: &Path, to: &Path, metadata: &Metadata, small: Small) -> Result<()> {
+/// Returns the file that was read, unless it is a symlink.
+fn clone_entry(
+    from: &Path,
+    to: &Path,
+    metadata: &Metadata,
+    small: Small,
+) -> Result<Option<Metadata>> {
     if metadata.is_symlink() {
         std::os::unix::fs::symlink(fs::read_link(from)?, to)?;
-        return copy_metadata_linux(from, to, MetadataTarget::Symlink);
+        copy_metadata_linux(from, to, MetadataTarget::Symlink)?;
+        return Ok(None);
     }
+    let mut source = fs::File::open(from)?;
+    let mut copy = fs::File::options().write(true).create_new(true).open(to)?;
     if small == Small::Write && metadata.len() <= SMALL {
-        // Not `fs::copy`, which shares the blocks.
-        let contents = fs::read(from)?;
-        let mut copy = fs::File::options().write(true).create_new(true).open(to)?;
-        std::io::Write::write_all(&mut copy, &contents)?;
+        // Not `io::copy`, which shares the blocks.
+        let mut contents = Vec::new();
+        source.read_to_end(&mut contents)?;
+        copy.write_all(&contents)?;
     } else {
-        reflink_file_linux(from, to)?;
+        reflink_linux(&source, &copy, from)?;
     }
-    copy_metadata_linux(from, to, MetadataTarget::FileOrDirectory)
+    let read = source.metadata()?;
+    copy_metadata_linux(from, to, MetadataTarget::FileOrDirectory)?;
+    Ok(Some(read))
 }
 
 pub(super) fn import_directory_linux(
@@ -255,12 +271,15 @@ fn import_directory_linux_with_filter(
 }
 
 pub(super) fn reflink_file_linux(from: &Path, to: &Path) -> Result<()> {
-    use std::fs::{File, OpenOptions};
+    let source = fs::File::open(from)?;
+    let destination = fs::File::options().write(true).create_new(true).open(to)?;
+    reflink_linux(&source, &destination, from)
+}
+
+fn reflink_linux(source: &fs::File, destination: &fs::File, from: &Path) -> Result<()> {
     use std::os::fd::AsRawFd;
 
     const FICLONE: libc::c_ulong = 0x4004_9409;
-    let source = File::open(from)?;
-    let destination = OpenOptions::new().write(true).create_new(true).open(to)?;
     // SAFETY: both file descriptors come from live `File` values, and FICLONE
     // only reads the source fd while mutating the destination file.
     if unsafe { libc::ioctl(destination.as_raw_fd(), FICLONE, source.as_raw_fd()) } == 0 {

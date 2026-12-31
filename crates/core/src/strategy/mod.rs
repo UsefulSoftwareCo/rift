@@ -1,7 +1,8 @@
 #[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]
 use crate::{Error, filter::CopyFilter};
 use crate::{InitProgress, Result};
-use std::fs;
+use std::collections::HashMap;
+use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "macos")]
@@ -22,8 +23,12 @@ pub(crate) enum Contents<'a> {
     },
 }
 
+/// The state of source files just after their contents were read, if the
+/// strategy opened them: a path may lead to another file a moment later.
+pub(crate) type CopiedFiles = HashMap<PathBuf, Metadata>;
+
 pub(crate) trait Strategy {
-    fn copy_directory(&self, from: &Path, to: &Path, what: Contents) -> Result<()>;
+    fn copy_directory(&self, from: &Path, to: &Path, what: Contents) -> Result<CopiedFiles>;
 
     fn initialize_directory(
         &self,
@@ -62,7 +67,7 @@ struct UnsupportedStrategy;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl Strategy for UnsupportedStrategy {
-    fn copy_directory(&self, _from: &Path, _to: &Path, _what: Contents) -> Result<()> {
+    fn copy_directory(&self, _from: &Path, _to: &Path, _what: Contents) -> Result<CopiedFiles> {
         Err(Error::CowUnavailable(
             "no copy-on-write strategy has been implemented for this platform".into(),
         ))
@@ -91,7 +96,7 @@ pub(crate) struct TestStrategy;
 
 #[cfg(test)]
 impl Strategy for TestStrategy {
-    fn copy_directory(&self, from: &Path, to: &Path, what: Contents) -> Result<()> {
+    fn copy_directory(&self, from: &Path, to: &Path, what: Contents) -> Result<CopiedFiles> {
         fs::create_dir(to)?;
         let filter = match what {
             Contents::All => CopyFilter::default(),
@@ -126,7 +131,7 @@ impl Strategy for TestStrategy {
             }
             fs::copy(entry.path(), destination)?;
         }
-        Ok(())
+        Ok(CopiedFiles::new())
     }
 }
 
@@ -135,7 +140,7 @@ pub(crate) struct FailureStrategy;
 
 #[cfg(test)]
 impl Strategy for FailureStrategy {
-    fn copy_directory(&self, _from: &Path, _to: &Path, _what: Contents) -> Result<()> {
+    fn copy_directory(&self, _from: &Path, _to: &Path, _what: Contents) -> Result<CopiedFiles> {
         Err(Error::CowUnavailable("test failure".into()))
     }
 }

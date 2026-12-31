@@ -253,7 +253,7 @@ impl Manager {
         // it shows here, before anything is copied.
         let work = task && options.copy_mode == CopyMode::Filtered;
         if task {
-            task::check_root(&from)?;
+            task::check_root(&from, work)?;
         }
         let leave_out = match work && !task::is_sparse(&from)? {
             true => config.leave_out(),
@@ -270,7 +270,8 @@ impl Manager {
                 CopyMode::All => Contents::All,
                 CopyMode::Filtered => Contents::Filtered { leave_out },
             };
-            self.strategy.copy_directory(&from, &partial, contents)?;
+            #[cfg_attr(not(unix), allow(unused_variables))]
+            let copied = self.strategy.copy_directory(&from, &partial, contents)?;
             // A btrfs snapshot is of one moment, and has it already.
             let git_directory = partial.join(".git");
             if git_copy::applies_to(&from) && !git_directory.exists() {
@@ -281,7 +282,7 @@ impl Manager {
                 git_copy::copy(&from.join(".git"), &git_directory, scope)?;
             }
             #[cfg(unix)]
-            index::refresh(&from, &partial, started)?;
+            index::refresh(&partial, &copied, started)?;
             marker::write(&partial, &id)?;
             if git.is_repository() {
                 git::hide_marker(&partial)?;
