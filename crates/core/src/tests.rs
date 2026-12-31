@@ -1676,6 +1676,8 @@ fn a_task_leaves_out_what_the_commit_it_starts_from_names() {
     git(&root, &["merge", "-q", "--ff-only", "origin/main"]);
     fs::write(root.join(".git/info/exclude"), "/.rift\n*.local\n").unwrap();
     fs::write(root.join("two/data.local"), "ignored").unwrap();
+    fs::create_dir_all(root.join("two/deeper/still")).unwrap();
+    fs::write(root.join("two/deeper/still/data.local"), "ignored").unwrap();
     fs::write(root.join("data.local"), "ignored").unwrap();
     fs::write(other.join(".rift.toml"), names("two")).unwrap();
     advance(&temp, "leaves out two");

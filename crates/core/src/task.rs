@@ -244,10 +244,13 @@ fn advance(dir: &Path, tip: &str, settings: Option<Settings>) -> Result<Option<C
     {
         set_left_out(dir, config.leave_out())?;
         check_out(dir, tip)?;
-        // The copy may have ignored files in there, from the root.
+        // The copy may have ignored files in there, from the root. A path that
+        // leads elsewhere through a symbolic link stays.
         for directory in config.leave_out() {
-            let directory = directory.to_string_lossy();
-            run(dir, &["clean", "--quiet", "-ffdx", "--", &directory])?;
+            let directory = dir.join(directory);
+            if directory.is_dir() && fs::canonicalize(&directory)? == directory {
+                fs::remove_dir_all(directory)?;
+            }
         }
     }
     Ok(Some(config))
