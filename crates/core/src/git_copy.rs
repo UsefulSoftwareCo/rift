@@ -8,7 +8,7 @@
 //! except that a lock belongs to a process that works in the source.
 
 use crate::{Error, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, Metadata};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -62,7 +62,7 @@ pub(crate) fn copy(from: &Path, to: &Path) -> Result<()> {
 
 /// `step` runs between any two steps in which the source could change.
 fn copy_observed(from: &Path, to: &Path, step: &mut dyn FnMut()) -> Result<()> {
-    fs::create_dir(to)?;
+    create_in_read_only(to)?;
     let ours = owner(&fs::symlink_metadata(to)?);
     let mut copied = Listing::new();
     for _ in 0..MAX_ROUNDS {
@@ -80,6 +80,22 @@ fn copy_observed(from: &Path, to: &Path, step: &mut dyn FnMut()) -> Result<()> {
         "{} kept changing while it was copied; try again",
         from.display()
     )))
+}
+
+/// The workspace has the mode of its source already, which may be read-only.
+fn create_in_read_only(directory: &Path) -> io::Result<()> {
+    let created = fs::create_dir(directory);
+    let (Err(error), Some(parent)) = (&created, directory.parent()) else {
+        return created;
+    };
+    if error.kind() != ErrorKind::PermissionDenied {
+        return created;
+    }
+    let before = mode(&fs::metadata(parent)?);
+    set_mode(parent, before | 0o300)?;
+    let created = fs::create_dir(directory);
+    set_mode(parent, before)?;
+    created
 }
 
 /// Whether something changed so shortly before `start`, or after it, that its
@@ -174,9 +190,16 @@ fn update(
         }
     }
     let mut vanished = Vec::new();
+    // Hard links to one file stay that.
+    let mut links = HashMap::new();
     for (path, new) in &wanted {
         let old = copied.get(path);
+        let inode = match &new.kind {
+            Kind::File(state) => state.inode(),
+            _ => None,
+        };
         if old == Some(new) {
+            inode.map(|inode| links.insert(inode, path));
             continue;
         }
         let (source, destination) = (from.join(path), to.join(path));
@@ -191,6 +214,10 @@ fn update(
             }
             Kind::File(_) => {
                 step();
+                if let Some(twin) = inode.and_then(|inode| links.get(&inode)) {
+                    fs::hard_link(to.join(twin), &destination)?;
+                    continue;
+                }
                 if let Err(error) = copy_file(&source, &destination) {
                     let source_is_gone =
                         gone(&error) && fs::symlink_metadata(&source).is_err_and(|e| gone(&e));
@@ -204,6 +231,7 @@ fn update(
                     vanished.push(path.clone());
                     continue;
                 }
+                inode.map(|inode| links.insert(inode, path));
             }
             Kind::Symlink(target) => copy_symlink(target, &source, &destination)?,
         }
@@ -262,6 +290,10 @@ mod platform {
             ])
         }
 
+        pub(super) fn inode(&self) -> Option<(i64, i64)> {
+            Some((self.0[0], self.0[1]))
+        }
+
         pub(super) fn changed(&self) -> Option<SystemTime> {
             let [.., seconds, nanoseconds] = self.0;
             let since_epoch = Duration::new(seconds.try_into().ok()?, nanoseconds as u32);
@@ -303,6 +335,10 @@ mod platform {
     impl FileState {
         pub(super) fn of(metadata: &Metadata) -> Self {
             Self(metadata.len(), metadata.modified().ok())
+        }
+
+        pub(super) fn inode(&self) -> Option<(i64, i64)> {
+            None
         }
 
         pub(super) fn changed(&self) -> Option<SystemTime> {
@@ -395,6 +431,7 @@ mod tests {
         fs::create_dir(git_dir.join("hooks")).unwrap();
         fs::write(git_dir.join("hooks/deps.lock"), "mine").unwrap();
         std::os::unix::fs::symlink("deps.lock", git_dir.join("hooks/link")).unwrap();
+        fs::hard_link(git_dir.join("hooks/deps.lock"), git_dir.join("hooks/hard")).unwrap();
         std::os::unix::fs::symlink("nowhere", git_dir.join("hooks/dangling")).unwrap();
         source
     }
@@ -469,7 +506,7 @@ mod tests {
     }
 
     #[test]
-    fn copy_keeps_times_and_leaves_the_source_alone() {
+    fn copy_keeps_times_and_hard_links_and_leaves_the_source_alone() {
         let temp = TempDir::new().unwrap();
         let from = repository(&temp).join(".git");
         let before = list(&from, &mut || {}).unwrap();
@@ -477,8 +514,25 @@ mod tests {
         copy(&from, &to).unwrap();
 
         assert_eq!(before, list(&from, &mut || {}).unwrap());
+        let inode = |name: &str| read_entry(&to.join("hooks").join(name)).unwrap().kind;
+        assert_eq!(inode("deps.lock"), inode("hard"));
         let time = |dir: &Path| fs::metadata(dir.join("index")).unwrap().modified().unwrap();
         assert_eq!(time(&from), time(&to));
+    }
+
+    #[test]
+    fn copy_goes_into_a_read_only_workspace() {
+        let temp = TempDir::new().unwrap();
+        let from = repository(&temp).join(".git");
+        let target = temp.path().join("target");
+        fs::create_dir(&target).unwrap();
+        set_mode(&target, 0o555).unwrap();
+        copy(&from, &target.join(".git")).unwrap();
+
+        let after = mode(&fs::metadata(&target).unwrap());
+        set_mode(&target, 0o755).unwrap();
+        assert_eq!(after & 0o777, 0o555);
+        assert!(contents(&from) == contents(&target.join(".git")));
     }
 
     #[test]

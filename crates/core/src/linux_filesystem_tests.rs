@@ -1,5 +1,5 @@
 use crate::test_support::linux_extents::{assert_shared_extents_when_reliable, is_btrfs_subvolume};
-use crate::{Create, Error, InitOutcome, Manager};
+use crate::{CopyMode, Create, CreateOptions, Error, InitOutcome, Manager};
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -37,6 +37,22 @@ fn production_supported_linux_filesystem_round_trip() {
     assert_btrfs_subvolume_if_required(&child);
     assert_rich_copy(&child);
     assert_detached_git_copy(&source, &child);
+
+    // Only a snapshot has the lock of a process that works in the source.
+    let lock = Path::new(".git/refs/heads/other.lock");
+    fs::write(source.join(lock), "half").unwrap();
+    let full = manager
+        .create_with_options(
+            Create::new(source.clone()).named("full"),
+            CreateOptions::default().copy_mode(CopyMode::All),
+        )
+        .unwrap();
+    fs::remove_file(source.join(lock)).unwrap();
+    assert_btrfs_subvolume_if_required(&full);
+    assert_rich_copy(&full);
+    assert_detached_git_copy(&source, &full);
+    assert_eq!(full.join(lock).exists(), is_btrfs_subvolume(&full).unwrap());
+    manager.remove(&full).unwrap();
 
     let custom_parent = temp.path().join("custom-storage");
     let custom = manager

@@ -251,8 +251,10 @@ impl Manager {
         let result: Result<()> = (|| {
             self.strategy
                 .copy_directory(&from, &partial, options.copy_mode)?;
-            if options.copy_mode == CopyMode::Filtered && git_copy::applies_to(&from) {
-                git_copy::copy(&from.join(".git"), &partial.join(".git"))?;
+            // A btrfs snapshot is of one moment, and has it already.
+            let git_directory = partial.join(".git");
+            if git_copy::applies_to(&from) && !git_directory.exists() {
+                git_copy::copy(&from.join(".git"), &git_directory)?;
             }
             marker::write(&partial, &id)?;
             if git.is_repository() {

@@ -9,10 +9,23 @@ pub(super) struct ApfsStrategy;
 impl Strategy for ApfsStrategy {
     fn copy_directory(&self, from: &Path, to: &Path, mode: CopyMode) -> Result<()> {
         match mode {
-            CopyMode::All => clone_path_apfs(from, to),
+            CopyMode::All => clone_directory_apfs(from, to),
             CopyMode::Filtered => clone_filtered_directory_apfs(from, to),
         }
     }
+}
+
+/// Each entry at once, except the `.git` that `git_copy` copies.
+fn clone_directory_apfs(from: &Path, to: &Path) -> Result<()> {
+    let filter = CopyFilter::only_git(from);
+    fs::create_dir(to)?;
+    for entry in fs::read_dir(from)? {
+        let name = entry?.file_name();
+        if !filter.excludes(Path::new(&name)) {
+            clone_path_apfs(&from.join(&name), &to.join(&name))?;
+        }
+    }
+    copy_metadata_apfs(from, to, MetadataTarget::FileOrDirectory)
 }
 
 fn clone_filtered_directory_apfs(from: &Path, to: &Path) -> Result<()> {
@@ -81,9 +94,11 @@ fn clone_path_apfs(from: &Path, to: &Path) -> Result<()> {
         .map_err(|_| Error::Path(format!("path contains a null byte: {}", from.display())))?;
     let destination = CString::new(to.as_os_str().as_bytes())
         .map_err(|_| Error::Path(format!("path contains a null byte: {}", to.display())))?;
+    // From <sys/clonefile.h>: a symlink itself, not what it leads to.
+    const CLONE_NOFOLLOW: u32 = 0x0001;
     // SAFETY: `source` and `destination` are null-terminated C strings
     // built above, and both live for the duration of the call.
-    let result = unsafe { libc::clonefile(source.as_ptr(), destination.as_ptr(), 0) };
+    let result = unsafe { libc::clonefile(source.as_ptr(), destination.as_ptr(), CLONE_NOFOLLOW) };
     if result == 0 {
         return Ok(());
     }
@@ -263,6 +278,34 @@ mod tests {
         );
         strategy.remove_directory(&destination).unwrap();
         assert!(!destination.exists());
+    }
+
+    #[test]
+    fn full_copy_keeps_links_and_leaves_git_to_git_copy() {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir_all(source.join(".git/objects")).unwrap();
+        fs::create_dir_all(source.join("vendor/.git")).unwrap();
+        fs::create_dir_all(source.join("node_modules")).unwrap();
+        std::os::unix::fs::symlink("node_modules", source.join("link")).unwrap();
+        std::os::unix::fs::symlink("nowhere", source.join("dangling")).unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o750)).unwrap();
+        let destination = temp.path().join("destination");
+        ApfsStrategy
+            .copy_directory(&source, &destination, CopyMode::All)
+            .unwrap();
+
+        assert!(!destination.join(".git").exists());
+        assert!(destination.join("vendor/.git").is_dir());
+        assert!(destination.join("node_modules").is_dir());
+        for (link, target) in [("link", "node_modules"), ("dangling", "nowhere")] {
+            assert_eq!(
+                fs::read_link(destination.join(link)).unwrap(),
+                Path::new(target)
+            );
+        }
+        let mode = fs::metadata(&destination).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o750);
     }
 
     #[test]

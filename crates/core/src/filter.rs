@@ -12,6 +12,7 @@ pub(crate) struct CopyFilter {
     tracked: HashSet<PathBuf>,
     /// `git_copy` copies the `.git` directory of the source.
     without_git: bool,
+    with_artifacts: bool,
 }
 
 impl CopyFilter {
@@ -27,12 +28,22 @@ impl CopyFilter {
         Ok(Self {
             tracked,
             without_git: git_copy::applies_to(source),
+            with_artifacts: false,
         })
+    }
+
+    /// For a copy of everything.
+    pub(crate) fn only_git(source: &Path) -> Self {
+        Self {
+            without_git: git_copy::applies_to(source),
+            with_artifacts: true,
+            ..Self::default()
+        }
     }
 
     pub(crate) fn excludes(&self, path: &Path) -> bool {
         (self.without_git && path.starts_with(".git"))
-            || (is_artifact(path) && !self.tracked.contains(path))
+            || (!self.with_artifacts && is_artifact(path) && !self.tracked.contains(path))
     }
 }
 

@@ -44,7 +44,8 @@ fn same_filesystem_parent<'a>(from: &Path, to: &'a Path) -> Result<&'a Path> {
 
 pub(super) fn clone_directory_linux(from: &Path, to: &Path) -> Result<()> {
     fs::create_dir(to)?;
-    import_directory_linux(from, to, &mut |_| {})?;
+    let filter = CopyFilter::only_git(from);
+    import_directory_linux_with_filter(from, to, &mut |_| {}, Some(filter))?;
     copy_metadata_linux(from, to, MetadataTarget::FileOrDirectory)
 }
 
