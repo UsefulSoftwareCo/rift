@@ -1,4 +1,4 @@
-use crate::{Result, git};
+use crate::{Result, git, git_copy};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
@@ -10,6 +10,8 @@ use std::path::{Component, Path, PathBuf};
 pub(crate) struct CopyFilter {
     /// Tracked paths that look like artifacts, with their artifact ancestors.
     tracked: HashSet<PathBuf>,
+    /// `git_copy` copies the `.git` directory of the source.
+    without_git: bool,
 }
 
 impl CopyFilter {
@@ -22,17 +24,24 @@ impl CopyFilter {
                     .map(Path::to_path_buf),
             );
         }
-        Ok(Self { tracked })
+        Ok(Self {
+            tracked,
+            without_git: git_copy::applies_to(source),
+        })
     }
 
     pub(crate) fn excludes(&self, path: &Path) -> bool {
-        is_artifact(path) && !self.tracked.contains(path)
+        (self.without_git && path.starts_with(".git"))
+            || (is_artifact(path) && !self.tracked.contains(path))
     }
 }
 
 fn is_artifact(path: &Path) -> bool {
+    // What a repository keeps for itself is no artifact: a branch may be called
+    // `build/linux`, and its ref then lies in a folder of that name.
     let parts = path
         .components()
+        .take_while(|component| component.as_os_str() != ".git")
         .filter_map(|component| match component {
             Component::Normal(part) => Some(part),
             _ => None,
@@ -91,5 +100,8 @@ mod tests {
         assert!(filter.excludes(Path::new("packages/app/node_modules/react/index.js")));
         assert!(filter.excludes(Path::new("packages/app/.yarn/cache/react.zip")));
         assert!(!filter.excludes(Path::new("packages/app/package-lock.json")));
+        assert!(!filter.excludes(Path::new(".git/refs/heads/build/linux")));
+        assert!(!filter.excludes(Path::new("vendor/lib/.git/refs/remotes/origin/dist")));
+        assert!(filter.excludes(Path::new("node_modules/lib/.git/HEAD")));
     }
 }

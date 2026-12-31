@@ -1,6 +1,7 @@
 mod config;
 mod filter;
 mod git;
+mod git_copy;
 mod hook;
 mod id;
 mod marker;
@@ -244,36 +245,39 @@ impl Manager {
             HookMode::Skip => config::Config::default(),
         };
 
-        if let Err(error) = self
-            .strategy
-            .copy_directory(&from, &destination, options.copy_mode)
-        {
-            if destination.exists() {
-                let _ = self.strategy.remove_directory(&destination);
-            }
-            return Err(error);
-        }
-
+        // A copy that is killed halfway must not look like a workspace, so it
+        // gets its name only when it is complete.
+        let partial = destination_parent.join(format!(".rift-{id}.partial"));
         let result: Result<()> = (|| {
-            marker::write(&destination, &id)?;
-            if git.is_repository() {
-                git::hide_marker(&destination)?;
-                if task {
-                    task::start(&destination, name.as_str())?;
-                } else {
-                    git::detach_destination(&destination)?;
-                }
+            self.strategy
+                .copy_directory(&from, &partial, options.copy_mode)?;
+            if options.copy_mode == CopyMode::Filtered && git_copy::applies_to(&from) {
+                git_copy::copy(&from.join(".git"), &partial.join(".git"))?;
             }
+            marker::write(&partial, &id)?;
             if git.is_repository() {
+                git::hide_marker(&partial)?;
+                if task {
+                    task::start(&partial, name.as_str())?;
+                } else {
+                    git::detach_destination(&partial)?;
+                }
                 git::hide_marker(&from)?;
             }
-            self.registry.insert_child(&id, &source.id, &destination)?;
+            if destination.exists() {
+                return Err(Error::AlreadyExists(destination.clone()));
+            }
+            fs::rename(&partial, &destination)?;
             Ok(())
         })();
-        if result.is_err() {
-            let _ = self.strategy.remove_directory(&destination);
+        if result.is_err() && partial.exists() {
+            let _ = self.strategy.remove_directory(&partial);
         }
         result?;
+        if let Err(error) = self.registry.insert_child(&id, &source.id, &destination) {
+            let _ = self.strategy.remove_directory(&destination);
+            return Err(error);
+        }
         hook::run_postcreate(config.postcreate(), &from, &destination, &id, &source.id)?;
         Ok(destination)
     }

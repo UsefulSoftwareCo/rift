@@ -44,6 +44,8 @@ Default behavior:
 - `name` defaults to a random adjective-noun directory name independent of the rift ULID.
 - `into` defaults to the managed rift directory.
 - Copy the workspace while excluding known heavyweight regenerable dependency, build, and cache artifacts.
+- That copy's `.git` is the state of the source at one moment, whatever others fetch, commit or repack in it meanwhile. Git's lock files stay behind. If the source never rests, creation fails and says so.
+- The copy gets its name when it is complete. Until then it is `.rift-<id>.partial` beside it, and that is all a killed creation leaves.
 - Preserve manifests, lockfiles, dirty files, staged files, untracked files, and ignored files that are not part of the built-in excluded artifact set.
 - `copyAll` opts into exact copying, including dependency and build artifacts.
 - `hooks` defaults to true and runs `.rift.toml` postcreate hooks after workspace creation, Git preparation, and registry insertion. `hooks: false` skips config loading and hook execution.

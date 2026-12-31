@@ -957,6 +957,9 @@ struct PartialFailureStrategy;
 
 impl Strategy for PartialFailureStrategy {
     fn copy_directory(&self, _from: &Path, to: &Path, _mode: CopyMode) -> Result<()> {
+        // Were this killed here, nobody would take what is left for a workspace.
+        let name = to.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with(".rift-") && name.ends_with(".partial"));
         fs::create_dir(to)?;
         fs::write(to.join("copied-before-failure.txt"), "partial")?;
         fs::create_dir(to.join("nested"))?;
