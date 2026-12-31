@@ -1,18 +1,24 @@
-use super::{Strategy, StrategyInit};
-use crate::{CopyMode, Error, InitProgress, Result, filter::CopyFilter};
-use std::fs;
-use std::path::Path;
+use super::{Contents, Strategy, StrategyInit};
+use crate::{Error, InitProgress, Result, filter::CopyFilter, parallel};
+use std::fs::{self, Metadata};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 pub(super) struct LinuxReflinkStrategy;
 
 impl Strategy for LinuxReflinkStrategy {
-    fn copy_directory(&self, from: &Path, to: &Path, mode: CopyMode) -> Result<()> {
+    fn copy_directory(&self, from: &Path, to: &Path, what: Contents) -> Result<()> {
         let destination_parent = same_filesystem_parent(from, to)?;
         verify_reflinks_linux(destination_parent)?;
-        match mode {
-            CopyMode::All => clone_directory_linux(from, to),
-            CopyMode::Filtered => clone_directory_linux_filtered(from, to),
+        match what {
+            Contents::All => clone_tree(from, to, &CopyFilter::only_git(from), Small::Share),
+            Contents::Filtered { leave_out } => clone_tree(
+                from,
+                to,
+                &CopyFilter::for_source(from, leave_out)?,
+                Small::Write,
+            ),
         }
     }
 
@@ -42,16 +48,128 @@ fn same_filesystem_parent<'a>(from: &Path, to: &'a Path) -> Result<&'a Path> {
     }
 }
 
-pub(super) fn clone_directory_linux(from: &Path, to: &Path) -> Result<()> {
-    fs::create_dir(to)?;
-    let filter = CopyFilter::only_git(from);
-    import_directory_linux_with_filter(from, to, &mut |_| {}, Some(filter))?;
-    copy_metadata_linux(from, to, MetadataTarget::FileOrDirectory)
+/// A shared block costs the filesystem more work than a small file has: it
+/// counts the owners of each, and all copies of one source queue for the locks
+/// of its counters.
+const SMALL: u64 = 64 * 1024;
+
+/// What to do with files up to [`SMALL`].
+#[derive(Clone, Copy, PartialEq)]
+enum Small {
+    Write,
+    Share,
 }
 
-pub(super) fn clone_directory_linux_filtered(from: &Path, to: &Path) -> Result<()> {
-    fs::create_dir(to)?;
-    import_directory_linux_filtered(from, to, &mut |_| {})?;
+struct Source {
+    path: PathBuf,
+    metadata: Metadata,
+}
+
+/// Others may remove files from the source while it is copied. Then the copy
+/// does not have them either.
+fn is_gone(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound)
+}
+
+/// Lists the source first. What the copy then makes of it needs no order,
+/// except that a directory comes before its contents, and has its mode and
+/// times when it is complete.
+fn clone_tree(from: &Path, to: &Path, filter: &CopyFilter, small: Small) -> Result<()> {
+    use std::collections::HashMap;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut directories = vec![vec![Source {
+        path: PathBuf::new(),
+        metadata: fs::symlink_metadata(from)?,
+    }]];
+    let mut files = Vec::new();
+    let mut first_links = HashMap::new();
+    let mut other_links = Vec::new();
+    let relative = |path: &Path| path.strip_prefix(from).map(Path::to_path_buf);
+    for entry in WalkDir::new(from)
+        .min_depth(1)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| relative(entry.path()).map_or(true, |path| !filter.excludes(&path)))
+    {
+        let entry = match entry {
+            Err(error) if error.path().is_some_and(is_gone) => continue,
+            entry => entry?,
+        };
+        let metadata = match fs::symlink_metadata(entry.path()) {
+            Err(_) if is_gone(entry.path()) => continue,
+            metadata => metadata?,
+        };
+        let path = relative(entry.path()).map_err(|error| Error::Path(error.to_string()))?;
+        if metadata.is_dir() {
+            directories.resize_with(directories.len().max(entry.depth() + 1), Vec::new);
+            directories[entry.depth()].push(Source { path, metadata });
+        } else if metadata.is_file() || metadata.is_symlink() {
+            if metadata.is_file() && metadata.nlink() > 1 {
+                let key = (metadata.dev(), metadata.ino());
+                if let Some(first) = first_links.get(&key) {
+                    other_links.push((PathBuf::clone(first), path));
+                    continue;
+                }
+                first_links.insert(key, path.clone());
+            }
+            files.push(Source { path, metadata });
+        } else {
+            return Err(Error::UnsupportedEntry(entry.path().to_path_buf()));
+        }
+    }
+
+    for level in &directories {
+        parallel::each(level, |directory| {
+            Ok(fs::create_dir(to.join(&directory.path))?)
+        })?;
+    }
+    parallel::each(&files, |file| {
+        let (source, copy) = (from.join(&file.path), to.join(&file.path));
+        let result = clone_entry(&source, &copy, &file.metadata, small);
+        if result.is_err() && is_gone(&source) {
+            return match fs::remove_file(copy) {
+                Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
+                _ => Ok(()),
+            };
+        }
+        result
+    })?;
+    for (first, other) in other_links {
+        let (first, copy) = (to.join(first), to.join(&other));
+        // The first may have gone, or be another file by now.
+        if !is_gone(&first) {
+            fs::hard_link(first, copy)?;
+        } else if !is_gone(&from.join(&other)) {
+            let source = from.join(other);
+            clone_entry(&source, &copy, &fs::symlink_metadata(&source)?, small)?;
+        }
+    }
+    for level in directories.iter().rev() {
+        parallel::each(level, |directory| {
+            let (source, copy) = (from.join(&directory.path), to.join(&directory.path));
+            match copy_metadata_linux(&source, &copy, MetadataTarget::FileOrDirectory) {
+                Err(_) if is_gone(&source) => Ok(()),
+                result => result,
+            }
+        })?;
+    }
+    Ok(())
+}
+
+fn clone_entry(from: &Path, to: &Path, metadata: &Metadata, small: Small) -> Result<()> {
+    if metadata.is_symlink() {
+        std::os::unix::fs::symlink(fs::read_link(from)?, to)?;
+        return copy_metadata_linux(from, to, MetadataTarget::Symlink);
+    }
+    if small == Small::Write && metadata.len() <= SMALL {
+        // Not `fs::copy`, which shares the blocks.
+        let contents = fs::read(from)?;
+        let mut copy = fs::File::options().write(true).create_new(true).open(to)?;
+        std::io::Write::write_all(&mut copy, &contents)?;
+    } else {
+        reflink_file_linux(from, to)?;
+    }
     copy_metadata_linux(from, to, MetadataTarget::FileOrDirectory)
 }
 
@@ -66,10 +184,10 @@ pub(super) fn import_directory_linux(
 pub(super) fn import_directory_linux_filtered(
     from: &Path,
     to: &Path,
-    progress: &mut dyn FnMut(InitProgress),
+    leave_out: &[PathBuf],
 ) -> Result<()> {
-    let filter = CopyFilter::for_source(from)?;
-    import_directory_linux_with_filter(from, to, progress, Some(filter))
+    let filter = CopyFilter::for_source(from, leave_out)?;
+    import_directory_linux_with_filter(from, to, &mut |_| {}, Some(filter))
 }
 
 fn import_directory_linux_with_filter(
@@ -184,13 +302,20 @@ pub(super) fn copy_metadata_linux(from: &Path, to: &Path, target: MetadataTarget
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let metadata = fs::symlink_metadata(from)?;
+    let ours = fs::symlink_metadata(to)?;
     let destination = c_path(to)?;
+    // Each change that is none would still wait for the filesystem's log.
+    let same_owner = (ours.uid(), ours.gid()) == (metadata.uid(), metadata.gid());
     // SAFETY: `destination` is a valid null-terminated path, and uid/gid come
     // from filesystem metadata for `from`.
-    if unsafe { libc::lchown(destination.as_ptr(), metadata.uid(), metadata.gid()) } != 0 {
+    if !same_owner
+        && unsafe { libc::lchown(destination.as_ptr(), metadata.uid(), metadata.gid()) } != 0
+    {
         return Err(std::io::Error::last_os_error().into());
     }
-    if matches!(target, MetadataTarget::FileOrDirectory) {
+    if matches!(target, MetadataTarget::FileOrDirectory)
+        && (!same_owner || ours.mode() != metadata.mode())
+    {
         fs::set_permissions(to, fs::Permissions::from_mode(metadata.mode()))?;
     }
     copy_xattrs_linux(from, to)?;
@@ -361,7 +486,7 @@ mod tests {
         std::os::unix::fs::symlink("file.txt", nested.join("link.txt")).unwrap();
 
         LinuxStrategy
-            .copy_directory(&source, &destination, CopyMode::All)
+            .copy_directory(&source, &destination, Contents::All)
             .unwrap();
 
         assert_eq!(
@@ -411,7 +536,7 @@ mod tests {
         }
 
         assert!(matches!(
-            LinuxStrategy.copy_directory(&source, &other.path().join("destination"), CopyMode::All),
+            LinuxStrategy.copy_directory(&source, &other.path().join("destination"), Contents::All),
             Err(Error::CowUnavailable(_))
         ));
     }
@@ -426,7 +551,7 @@ mod tests {
         fs::create_dir(&source).unwrap();
 
         assert!(matches!(
-            LinuxStrategy.copy_directory(&source, &destination, CopyMode::All),
+            LinuxStrategy.copy_directory(&source, &destination, Contents::All),
             Err(Error::CowUnavailable(_))
         ));
         assert!(!destination.exists());

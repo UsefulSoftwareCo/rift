@@ -1,4 +1,4 @@
-use crate::{Error, Manager, Result, git};
+use crate::{Error, Manager, Result, filter, git};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,8 @@ fn run(dir: &Path, args: &[&str]) -> Result<String> {
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_COMMON_DIR")
+        // Looking at the root must not be in the way of others who use it.
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .args(args)
         .output()?;
     if !result.status.success() {
@@ -58,7 +60,16 @@ fn has_origin(dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
-fn clean(dir: &Path, expected: &str) -> Result<()> {
+/// What the checkout has beside its commit, as Git's paths with their state.
+fn changes(dir: &Path) -> Result<Vec<String>> {
+    let args = ["status", "--porcelain", "-z", "--no-renames"];
+    let untracked = ["--untracked-files=normal", "--ignore-submodules=none"];
+    let changes = run(dir, &[&args[..], &untracked].concat())?;
+    let changes = changes.split('\0').filter(|change| !change.is_empty());
+    Ok(changes.map(str::to_owned).collect())
+}
+
+fn at_branch(dir: &Path, expected: &str) -> Result<()> {
     if !git::check_source(dir)?.is_repository()
         || fs::canonicalize(run(dir, &["rev-parse", "--show-toplevel"])?)? != dir
         || branch(dir)? != expected
@@ -68,31 +79,80 @@ fn clean(dir: &Path, expected: &str) -> Result<()> {
             dir.display()
         )));
     }
-    if !run(
-        dir,
-        &[
-            "status",
-            "--porcelain",
-            "--untracked-files=normal",
-            "--ignore-submodules=none",
-        ],
-    )?
-    .is_empty()
-    {
+    Ok(())
+}
+
+fn clean(dir: &Path, expected: &str) -> Result<()> {
+    at_branch(dir, expected)?;
+    if !changes(dir)?.is_empty() {
         return Err(refuse(&format!("uncommitted changes in {}", dir.display())));
     }
     Ok(())
 }
 
-pub(super) fn start(dir: &Path, name: &str) -> Result<()> {
+/// A task starts from a commit, so the root must have no other changes, except
+/// new artifacts, which the task does not get.
+pub(super) fn check_root(root: &Path) -> Result<()> {
+    at_branch(root, &branch(root)?)?;
+    let is_artifact = |change: &String| {
+        change
+            .strip_prefix("?? ")
+            .is_some_and(|path| filter::is_artifact(Path::new(path)))
+    };
+    if !changes(root)?.iter().all(is_artifact) {
+        return Err(refuse(&format!(
+            "uncommitted changes in {}",
+            root.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Whether somebody chose already which files are checked out here.
+pub(super) fn is_sparse(root: &Path) -> Result<bool> {
+    let sparse = ["config", "--type=bool", "--default=false", "--get"];
+    Ok(run(root, &[&sparse[..], &["core.sparseCheckout"]].concat())? == "true")
+}
+
+/// `dir` is a copy without `leave_out` of a root that was clean before.
+pub(super) fn start(
+    dir: &Path,
+    name: &str,
+    leave_out: &[PathBuf],
+    shares_objects: bool,
+) -> Result<()> {
     let task = Task {
         branch: name.to_owned(),
         target: branch(dir)?,
         start: head(dir)?,
         publish: has_origin(dir)?,
     };
-    clean(dir, &task.target)?;
+    if !leave_out.is_empty() {
+        let patterns = leave_out
+            .iter()
+            .map(|directory| format!("!/{}/\n", directory.display()))
+            .collect::<String>();
+        fs::write(
+            dir.join(".git/info/sparse-checkout"),
+            format!("/*\n{patterns}"),
+        )?;
+        run(dir, &["config", "core.sparseCheckoutCone", "false"])?;
+        run(dir, &["config", "core.sparseCheckout", "true"])?;
+    }
+    if shares_objects {
+        // Tidying up is for the root. Here it would write all objects again,
+        // instead of sharing the root's files.
+        run(dir, &["config", "maintenance.auto", "false"])?;
+    }
+    // This also marks in the index what is left out.
     run(dir, &["switch", "--no-track", "-c", name])?;
+    if clean(dir, name).is_err() {
+        // Somebody committed or pulled in the root while it was copied: some
+        // files are older or newer than the commit.
+        run(dir, &["reset", "--quiet", "--hard"])?;
+        run(dir, &["clean", "--quiet", "-ffd"])?;
+        clean(dir, name)?;
+    }
     let data = toml::to_string(&task).map_err(|e| refuse(&e.to_string()))?;
     fs::write(dir.join(".git/rift-task"), data)?;
     Ok(())

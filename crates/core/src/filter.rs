@@ -13,10 +13,11 @@ pub(crate) struct CopyFilter {
     /// `git_copy` copies the `.git` directory of the source.
     without_git: bool,
     with_artifacts: bool,
+    leave_out: Vec<PathBuf>,
 }
 
 impl CopyFilter {
-    pub(crate) fn for_source(source: &Path) -> Result<Self> {
+    pub(crate) fn for_source(source: &Path, leave_out: &[PathBuf]) -> Result<Self> {
         let mut tracked = HashSet::new();
         for path in git::tracked_files(source)? {
             tracked.extend(
@@ -29,6 +30,7 @@ impl CopyFilter {
             tracked,
             without_git: git_copy::applies_to(source),
             with_artifacts: false,
+            leave_out: leave_out.to_vec(),
         })
     }
 
@@ -43,11 +45,12 @@ impl CopyFilter {
 
     pub(crate) fn excludes(&self, path: &Path) -> bool {
         (self.without_git && path.starts_with(".git"))
+            || self.leave_out.iter().any(|left| path.starts_with(left))
             || (!self.with_artifacts && is_artifact(path) && !self.tracked.contains(path))
     }
 }
 
-fn is_artifact(path: &Path) -> bool {
+pub(crate) fn is_artifact(path: &Path) -> bool {
     // What a repository keeps for itself is no artifact: a branch may be called
     // `build/linux`, and its ref then lies in a folder of that name.
     let parts = path

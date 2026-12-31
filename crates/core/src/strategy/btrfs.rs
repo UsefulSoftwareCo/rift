@@ -1,3 +1,4 @@
+use super::Contents;
 use super::linux::{Filesystem, filesystem};
 #[cfg(test)]
 use super::reflink::c_path;
@@ -5,15 +6,15 @@ use super::reflink::{
     MetadataTarget, copy_metadata_linux, import_directory_linux, import_directory_linux_filtered,
 };
 use super::{Strategy, StrategyInit};
-use crate::{CopyMode, Error, InitProgress, Result};
+use crate::{Error, InitProgress, Result};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) struct BtrfsStrategy;
 
 impl Strategy for BtrfsStrategy {
-    fn copy_directory(&self, from: &Path, to: &Path, mode: CopyMode) -> Result<()> {
-        copy_directory_linux(from, to, mode)
+    fn copy_directory(&self, from: &Path, to: &Path, what: Contents) -> Result<()> {
+        copy_directory_linux(from, to, what)
     }
 
     fn initialize_directory(
@@ -29,7 +30,7 @@ impl Strategy for BtrfsStrategy {
     }
 }
 
-fn copy_directory_linux(from: &Path, to: &Path, mode: CopyMode) -> Result<()> {
+fn copy_directory_linux(from: &Path, to: &Path, what: Contents) -> Result<()> {
     if !is_btrfs_filesystem(from)? {
         return Err(Error::CowUnavailable(format!(
             "Linux snapshot creation requires btrfs; {} is on another filesystem",
@@ -39,16 +40,16 @@ fn copy_directory_linux(from: &Path, to: &Path, mode: CopyMode) -> Result<()> {
     if !is_btrfs_subvolume(from)? {
         return Err(Error::InitializationRequired(from.to_path_buf()));
     }
-    match mode {
-        CopyMode::All => create_btrfs_snapshot(from, to),
-        CopyMode::Filtered => create_filtered_btrfs_subvolume(from, to),
+    match what {
+        Contents::All => create_btrfs_snapshot(from, to),
+        Contents::Filtered { leave_out } => create_filtered_btrfs_subvolume(from, to, leave_out),
     }
 }
 
 #[cfg(target_os = "linux")]
-fn create_filtered_btrfs_subvolume(from: &Path, to: &Path) -> Result<()> {
+fn create_filtered_btrfs_subvolume(from: &Path, to: &Path, leave_out: &[PathBuf]) -> Result<()> {
     create_btrfs_subvolume(to)?;
-    import_directory_linux_filtered(from, to, &mut |_| {})?;
+    import_directory_linux_filtered(from, to, leave_out)?;
     copy_metadata_linux(from, to, MetadataTarget::FileOrDirectory)
 }
 
@@ -386,7 +387,7 @@ mod linux_tests {
         create_btrfs_subvolume(&source).unwrap();
         fs::write(source.join("file.txt"), "shared before mutation").unwrap();
 
-        copy_directory_linux(&source, &snapshot, CopyMode::All).unwrap();
+        copy_directory_linux(&source, &snapshot, Contents::All).unwrap();
         assert!(is_btrfs_subvolume(&snapshot).unwrap());
         assert_eq!(
             fs::read_to_string(snapshot.join("file.txt")).unwrap(),
@@ -394,7 +395,7 @@ mod linux_tests {
         );
         assert_copy_diverges_after_mutation(&source.join("file.txt"), &snapshot.join("file.txt"));
 
-        copy_directory_linux(&source, &filtered, CopyMode::Filtered).unwrap();
+        copy_directory_linux(&source, &filtered, Contents::Filtered { leave_out: &[] }).unwrap();
         assert!(is_btrfs_subvolume(&filtered).unwrap());
         assert_copy_diverges_after_mutation(&source.join("file.txt"), &filtered.join("file.txt"));
 
@@ -416,7 +417,7 @@ mod linux_tests {
             Err(Error::CowUnavailable(_))
         ));
         assert!(matches!(
-            copy_directory_linux(temp.path(), &temp.path().join("snapshot"), CopyMode::All),
+            copy_directory_linux(temp.path(), &temp.path().join("snapshot"), Contents::All),
             Err(Error::CowUnavailable(_))
         ));
 

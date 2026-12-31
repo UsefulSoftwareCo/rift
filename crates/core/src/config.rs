@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Default)]
 pub(crate) struct Config {
     postcreate: Vec<Postcreate>,
+    leave_out: Vec<PathBuf>,
 }
 
 impl Config {
@@ -19,6 +20,11 @@ impl Config {
 
     pub(crate) fn postcreate(&self) -> &[Postcreate] {
         &self.postcreate
+    }
+
+    /// Tracked directories that a task starts without.
+    pub(crate) fn leave_out(&self) -> &[PathBuf] {
+        &self.leave_out
     }
 }
 
@@ -39,6 +45,15 @@ struct RawConfig {
     version: u32,
     #[serde(default)]
     hooks: RawHooks,
+    #[serde(default)]
+    tasks: RawTasks,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTasks {
+    #[serde(default)]
+    leave_out: Vec<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -63,6 +78,12 @@ fn parse(path: &Path, contents: &str) -> Result<Config> {
             format!("unsupported config version {}", raw.version),
         ));
     }
+    let leave_out = raw
+        .tasks
+        .leave_out
+        .iter()
+        .map(|directory| leave_out(path, directory))
+        .collect::<Result<_>>()?;
     raw.hooks
         .postcreate
         .into_iter()
@@ -75,7 +96,28 @@ fn parse(path: &Path, contents: &str) -> Result<Config> {
             }
         })
         .collect::<Result<Vec<_>>>()
-        .map(|postcreate| Config { postcreate })
+        .map(|postcreate| Config {
+            postcreate,
+            leave_out,
+        })
+}
+
+/// It becomes a pattern of Git's sparse checkout, in which some characters have
+/// a meaning.
+fn leave_out(path: &Path, directory: &str) -> Result<PathBuf> {
+    let plain = |part: &str| {
+        !["", ".", "..", ".git"].contains(&part)
+            && part
+                .chars()
+                .all(|c| c.is_alphanumeric() || "._-@+".contains(c))
+    };
+    if !directory.split('/').all(plain) {
+        return Err(invalid_config(
+            path,
+            format!("cannot leave out `{directory}`: name a directory like `docs/old`"),
+        ));
+    }
+    Ok(directory.into())
 }
 
 fn invalid_config(path: &Path, message: impl Into<String>) -> Error {
@@ -113,6 +155,26 @@ run = "echo two"
                 .collect::<Vec<_>>(),
             vec!["echo one", "echo two"]
         );
+    }
+
+    #[test]
+    fn leaves_out_plain_directories_only() {
+        let with = |directory: &str| {
+            let text = format!("version = 1\n[tasks]\nleave_out = [{directory:?}]\n");
+            parse(Path::new(".rift.toml"), &text)
+        };
+        assert_eq!(
+            with("docs/.old").unwrap().leave_out(),
+            [PathBuf::from("docs/.old")]
+        );
+        for wrong in [
+            "", "/a", "a/", "../a", "a/./b", ".git", "a*", "!a", "a\nb", "a b",
+        ] {
+            assert!(
+                matches!(with(wrong), Err(Error::InvalidConfig { .. })),
+                "{wrong:?}"
+            );
+        }
     }
 
     #[test]

@@ -54,6 +54,23 @@ Default behavior:
 
 Default excluded artifacts are matched at any depth and include `node_modules`, `.pnpm-store`, `.yarn/cache`, `.yarn/unplugged`, `.yarn/install-state.gz`, `.yarn/build-state.yml`, `target`, `.venv`, `venv`, `.tox`, `.nox`, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.next`, `.nuxt`, `.svelte-kit`, `.turbo`, `.vite`, `.parcel-cache`, `.cache`, `dist`, `build`, and `coverage`. Files tracked by Git are always copied, even inside those directories.
 
+Creating many small files at once is what a copy costs on a busy filesystem, so a copy makes as few changes to it as it can: several files at a time, and small files (up to 64 KiB) are written instead of sharing their blocks, except with `copyAll`. Git's index gets the new inode numbers and change times of the files that are still what Git read in the source, so Git does not read them all again.
+
+A task (`rift create <name>`) starts from the source's commit:
+
+- The source must have no uncommitted changes; that is checked before anything is copied. If others commit, pull or edit there while it is copied, the task still gets exactly the files of its commit, and their work stays in the source.
+- Its `.git` has every object of the source. On Linux, objects and packs are hard links: Git never writes to them again, and either side may delete its own. Git's automatic maintenance is off in it, because repacking there would write all of them anew.
+- It leaves out what only the source needs: reflogs, stashes, linked worktrees, `refs/t3/` and T3 Code's checkpoint indexes, and unfinished object files.
+- It leaves out the directories that the project names under `[tasks]`, as a Git sparse checkout, so commits, merges and `git status` treat them as unchanged. `git sparse-checkout disable` brings them into the task. A source that is a sparse checkout itself passes on its own choice instead.
+- With `copyAll` it leaves out nothing.
+
+```toml
+version = 1
+
+[tasks]
+leave_out = [".repos"]
+```
+
 `.rift.toml` supports one v1 hook shape:
 
 ```toml

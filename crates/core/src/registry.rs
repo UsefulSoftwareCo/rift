@@ -45,7 +45,7 @@ impl Registry {
     pub(crate) fn open(path: impl AsRef<Path>) -> Result<Self> {
         let database = Connection::open(path)?;
         database.execute_batch(
-            "PRAGMA busy_timeout = 2000;
+            "PRAGMA busy_timeout = 60000;
              PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
              CREATE TABLE IF NOT EXISTS rift (
@@ -250,7 +250,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(journal_mode, "wal");
-        assert_eq!(busy_timeout, 2000);
+        assert_eq!(busy_timeout, 60_000);
     }
 
     #[test]

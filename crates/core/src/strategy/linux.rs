@@ -1,15 +1,17 @@
-use super::{Strategy, StrategyInit, btrfs::BtrfsStrategy, reflink::LinuxReflinkStrategy};
-use crate::{CopyMode, Error, InitProgress, Result};
+use super::{
+    Contents, Strategy, StrategyInit, btrfs::BtrfsStrategy, reflink::LinuxReflinkStrategy,
+};
+use crate::{Error, InitProgress, Result};
 use std::fs;
 use std::path::Path;
 
 pub(super) struct LinuxStrategy;
 
 impl Strategy for LinuxStrategy {
-    fn copy_directory(&self, from: &Path, to: &Path, mode: CopyMode) -> Result<()> {
+    fn copy_directory(&self, from: &Path, to: &Path, what: Contents) -> Result<()> {
         match filesystem(from)? {
-            Filesystem::Btrfs => BtrfsStrategy.copy_directory(from, to, mode),
-            Filesystem::Other => LinuxReflinkStrategy.copy_directory(from, to, mode),
+            Filesystem::Btrfs => BtrfsStrategy.copy_directory(from, to, what),
+            Filesystem::Other => LinuxReflinkStrategy.copy_directory(from, to, what),
         }
     }
 

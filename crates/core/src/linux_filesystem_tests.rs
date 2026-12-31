@@ -65,7 +65,7 @@ fn production_supported_linux_filesystem_round_trip() {
     assert_eq!(custom, custom_parent.join("custom"));
     assert_btrfs_subvolume_if_required(&custom);
     assert_rich_copy(&custom);
-    assert_native_cow_copy(
+    assert_copy_diverges_after_mutation(
         &source.join("nested/deeper/leaf.txt"),
         &child.join("nested/deeper/leaf.txt"),
     );
@@ -199,7 +199,8 @@ fn rich_git_workspace(root: &Path) -> PathBuf {
     git(&source, &["commit", "-m", "initial"]);
     fs::write(&file, "changed").unwrap();
     git(&source, &["add", "nested/file.txt"]);
-    fs::write(source.join("untracked.txt"), "new").unwrap();
+    // Large enough to be shared.
+    fs::write(source.join("untracked.txt"), "new ".repeat(50_000)).unwrap();
     source
 }
 
