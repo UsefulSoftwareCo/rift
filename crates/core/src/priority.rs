@@ -3,11 +3,11 @@
 //! `rift create` moves into a control group with more weight, if the machine
 //! has one: a systemd user service called [`GROUP`] that does nothing itself.
 
-use std::sync::Mutex;
-
 /// Where the process came from, while it is in the other group.
-static CAME_FROM: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+#[cfg(target_os = "linux")]
+static CAME_FROM: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
+#[cfg(target_os = "linux")]
 const GROUP: &str = "app.slice/rift-create.service";
 
 /// For the program `rift` only: it moves the whole process. Without such a
