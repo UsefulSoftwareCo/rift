@@ -8,6 +8,7 @@ mod id;
 mod index;
 mod marker;
 mod name;
+mod newest;
 mod parallel;
 pub mod priority;
 mod registry;
@@ -253,17 +254,26 @@ impl Manager {
         // New work starts from a commit. What the source looks like otherwise,
         // it shows here, before anything is copied.
         let work = task && options.copy_mode == CopyMode::Filtered;
+        // The remote answers while the files are copied.
+        let mut fetch = work.then(|| newest::fetch(&from));
         if task {
             task::check_root(&from, work)?;
         }
-        let leave_out = match work && !task::is_sparse(&from)? {
-            true => config.leave_out(),
-            false => &[],
+        let settings = match work && options.hook_mode == HookMode::Run {
+            true => Some(task::Settings {
+                leave_out: (!task::is_sparse(&from)?).then(|| config.leave_out()),
+            }),
+            false => None,
         };
+        let leave_out = settings.and_then(|settings| settings.leave_out);
+        let leave_out = leave_out.unwrap_or_default();
 
         // A copy that is killed halfway must not look like a workspace, so it
         // gets its name only when it is complete.
         let partial = destination_parent.join(format!(".rift-{id}.partial"));
+        let mut hooks = config.postcreate().to_vec();
+        let mut note = String::new();
+        let mut fetched = false;
         let result: Result<()> = (|| {
             #[cfg(unix)]
             let started = SystemTime::now();
@@ -273,6 +283,13 @@ impl Manager {
             };
             #[cfg_attr(not(unix), allow(unused_variables))]
             let copied = self.strategy.copy_directory(&from, &partial, contents)?;
+            // Before Git's files are copied: they then have the new commits.
+            let newest = match fetch.take() {
+                None => newest::Newest::Root(None),
+                Some(Err(newest)) => newest,
+                Some(Ok(fetch)) => fetch.finish(),
+            };
+            fetched = matches!(newest, newest::Newest::Remote { changed: true, .. });
             // A btrfs snapshot is of one moment, and has it already.
             let git_directory = partial.join(".git");
             if git_copy::applies_to(&from) && !git_directory.exists() {
@@ -291,7 +308,11 @@ impl Manager {
             if git.is_repository() {
                 git::hide_marker(&partial)?;
                 if task {
-                    task::start(&partial, name.as_str(), leave_out, work)?;
+                    let started = task::start(&partial, name.as_str(), settings, work, &newest)?;
+                    note = started.note;
+                    if let Some(config) = started.config {
+                        hooks = config.postcreate().to_vec();
+                    }
                 } else {
                     git::detach_destination(&partial)?;
                 }
@@ -311,7 +332,13 @@ impl Manager {
             let _ = self.strategy.remove_directory(&destination);
             return Err(error);
         }
-        hook::run_postcreate(config.postcreate(), &from, &destination, &id, &source.id)?;
+        if !note.is_empty() {
+            eprintln!("rift: {note}");
+        }
+        if fetched {
+            newest::tidy(&from);
+        }
+        hook::run_postcreate(&hooks, &from, &destination, &id, &source.id)?;
         Ok(destination)
     }
 
